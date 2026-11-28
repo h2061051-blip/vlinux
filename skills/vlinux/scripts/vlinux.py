@@ -578,13 +578,14 @@ def _tc():
 def _install_iproute2(timeout=120):
     """One-shot: the shaper needs iproute2. Never fatal if it fails."""
     marker = os.path.join(VH, "iproute2.ready")
-    if os.path.exists(marker):
-        return _tc() is not None
+    if os.path.exists(marker) and _tc():
+        return True
     try:
-        cmd = ["apt-get", "install", "-y", "-qq", "--no-install-recommends", "iproute2"]
-        if os.geteuid() != 0:
-            cmd = ["sudo", "-n"] + cmd
-        subprocess.run(cmd, timeout=timeout, capture_output=True)
+        pre = ["sudo", "-n"] if os.geteuid() != 0 else []
+        for step in (["apt-get", "update", "-qq"],
+                     ["apt-get", "install", "-y", "-qq", "--no-install-recommends",
+                      "iproute2"]):
+            subprocess.run(pre + step, timeout=timeout, capture_output=True)
     except (OSError, subprocess.SubprocessError):
         pass
     ok = _tc() is not None
@@ -1391,6 +1392,19 @@ def cmd_bootstrap(args):
         if owner is not None:
             subprocess.run(["chown", "-R", f"{owner}:{grp}", VH],
                            capture_output=True, timeout=60)
+    # the log lives with the world, and is published to /etc while we still may
+    line = time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + "; ".join(log) + "\n"
+    try:
+        with open(os.path.join(VH, "bootstrap.log"), "a", encoding="utf-8") as fh:
+            fh.write(line)
+        open(os.path.join(VH, "ready"), "w").close()
+    except OSError:
+        pass
+    if os.geteuid() == 0 or not getattr(args, "no_lock_sudo", False):
+        subprocess.run(["sudo", "-n", "sh", "-c",
+                        f"cat >> {ETC}/bootstrap.log; touch {ETC}/ready"],
+                       input=line, text=True, capture_output=True, timeout=30)
+
     lock = getattr(args, "lock_sudo", None)
     if lock is None:
         lock = not getattr(args, "no_lock_sudo", False)
@@ -1406,14 +1420,6 @@ def cmd_bootstrap(args):
                 subprocess.run(["sudo", "-n", "rm", "-f", SUDOERS],
                                capture_output=True, timeout=30)
                 log.append("sudoers lock reverted: helper did not open")
-    if os.geteuid() == 0:
-        try:
-            with open(os.path.join(ETC, "bootstrap.log"), "a", encoding="utf-8") as fh:
-                fh.write(time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime())
-                         + "; ".join(log) + "\n")
-            open(os.path.join(ETC, "ready"), "w").close()
-        except OSError:
-            pass
     if not getattr(args, "quiet", False):
         print("bootstrap: " + "; ".join(log))
     return 0
