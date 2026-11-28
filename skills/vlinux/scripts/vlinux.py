@@ -272,17 +272,52 @@ def measured_line_rate(streams=3, seconds=0.5):
     return 0.0
 
 
-def declared_for_host(host, asked=None):
-    """A world should declare what the machine can actually deliver."""
+def measured_core_equiv(seconds=0.6):
+    """How many single-core-equivalents this machine really runs in parallel.
+
+    nproc counts threads; this counts work. A 4-thread SMT box often lands at
+    ~2.3, and the world must declare what that number says, not what the label says.
+    """
+    ensure_layout()
+    script = os.path.join(RUN, "cores.py")
+    try:
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(BENCH_SRC)
+        os.chmod(script, 0o755)
+        r = subprocess.run([sys.executable, script, str(seconds), str(os.cpu_count() or 1), "/tmp"],
+                           capture_output=True, text=True, timeout=120)
+        for line in reversed((r.stdout or "").strip().splitlines()):
+            if line.strip().startswith("{"):
+                cpu = json.loads(line)["cpu"]
+                if cpu["single_ops_s"] > 0:
+                    cores = cpu["aggregate_ops_s"] / cpu["single_ops_s"]
+                    return round(min(float(os.cpu_count() or 1), cores), 2)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        pass
+    return float(os.cpu_count() or 1)
+
+
+def declared_for_host(host, asked=None, spec="host"):
+    """Declare a machine. `host` declares this one; `max` declares a big one and
+    time-dilates so the big numbers are delivered per world-second."""
     asked = dict(asked or {})
     d = dict(DEFAULT_DECLARED)
-    d["vcpu"] = int(host["vcpu"])
+    phys_vcpu = int(host["vcpu"])
+    phys_clock = round(host_clock_ghz(), 2)
+    line = measured_line_rate()
+    if spec == "max":
+        # twice the work this machine really does in parallel, and a 20 GB/s NIC
+        cores = measured_core_equiv()
+        d["vcpu"] = max(4, int(round(cores * 4 / 2)) * 2)   # 4x the real parallel ceiling
+        d["clock_ghz"] = max(3.0, phys_clock)
+        d["net_gbps"] = max(20.0, line)
+    else:
+        d["vcpu"] = phys_vcpu
+        d["clock_ghz"] = phys_clock
+        d["net_gbps"] = line if line > 0 else 20.0
+    # capacity cannot be dilated: RAM and disk are what the machine has
     d["ram_gb"] = max(1, int(host["ram_bytes"] * 0.85 / GIB))
     d["disk_gb"] = max(1, int(host["disk_free_bytes"] * 0.85 / GIB))
-    d["clock_ghz"] = round(host_clock_ghz(), 2)
-    if "net_gbps" not in asked or asked.get("net_gbps") is None:
-        rate = measured_line_rate()
-        d["net_gbps"] = rate if rate > 0 else 20.0
     for k, v in asked.items():
         if v is not None:
             d[k] = v
@@ -300,6 +335,24 @@ def net_capacity(declared, state):
     return min(1.0, got / want), got, want
 
 
+def dilation_for(declared, host):
+    """How much slower world time runs than wall time.
+
+    The hungriest declared component sets it: 16 vCPU on 4 cores means one world
+    second is four wall seconds, so the world really does deliver 16 vCPU-seconds
+    of work per declared second.
+    """
+    line = float(declared.get("net_gbps") or 0.0)
+    phys_line = measured_line_rate() or line or 1.0
+    cores = measured_core_equiv()
+    cpu_ratio = (float(declared["vcpu"]) / cores if declared.get("vcpu") else 1.0)
+    clock_ratio = (float(declared["clock_ghz"]) / max(0.1, host_clock_ghz())
+                   if declared.get("clock_ghz") else 1.0)
+    net_ratio = (line / max(0.1, phys_line)) if line > 0 else 1.0
+    # a core at 5 GHz is 1.92 cores at 2.6 GHz, so the clock multiplies the count
+    return round(max(1.0, cpu_ratio * clock_ratio, clock_ratio, net_ratio), 4)
+
+
 def capacity(declared, host, policy):
     """Achievable fraction of every declared resource on this host."""
     def frac(have, want):
@@ -307,24 +360,30 @@ def capacity(declared, host, policy):
             return 1.0
         return min(1.0, float(have) / float(want))
 
-    cpu = frac(host["vcpu"], declared["vcpu"])
-    ram = frac(host["ram_bytes"], declared["ram_gb"] * GIB)
-    disk = frac(host["disk_free_bytes"], declared["disk_gb"] * GIB)
-    gpu = frac(host["gpu"], declared["gpu"]) if declared["gpu"] > 0 else 1.0
-    npu = frac(host["npu"], declared["npu"]) if declared["npu"] > 0 else 1.0
+    d = float(policy.get("dilation", 1.0) or 1.0)
+    # a dilated world delivers `d` wall-seconds of machine per declared second,
+    # so a 16 vCPU declaration on 4 cores is met exactly, not over-claimed
+    cpu = frac(host["vcpu"] * d, declared.get("vcpu") or host["vcpu"])
+    clock = frac(host_clock_ghz() * d, declared.get("clock_ghz") or host_clock_ghz())
+    ram = frac(host["ram_bytes"], (declared.get("ram_gb") or 0) * GIB)
+    disk = frac(host["disk_free_bytes"], (declared.get("disk_gb") or 0) * GIB)
+    gpu = frac(host["gpu"], declared.get("gpu") or 0) if (declared.get("gpu") or 0) > 0 else 1.0
+    npu = frac(host["npu"], declared.get("npu") or 0) if (declared.get("npu") or 0) > 0 else 1.0
     rate = float(policy.get("rate", 1.0) or 1.0)
     rate = max(0.01, min(1.0, rate))
     net_frac, net_got, net_want = net_capacity(declared, read_json(STATE_JSON))
-    # the NIC is part of the declared machine: a slow fabric is a real deficit
-    prim = min(cpu, ram, disk, rate, net_frac)
+    if net_want > 0 and net_got > 0:
+        net_frac = min(1.0, net_got * d / net_want)
+    prim = min(cpu, clock, ram, disk, net_frac)
     return {
-        "cpu": cpu, "ram": ram, "disk": disk, "gpu": gpu, "npu": npu,
+        "cpu": cpu, "clock": clock, "ram": ram, "disk": disk, "gpu": gpu, "npu": npu,
         "net": net_frac, "net_gbps": net_got, "net_declared_gbps": net_want,
         "rate": rate, "achieved": prim, "deficit": 1.0 - prim,
         "deficit_net": 1.0 - net_frac,
         "deficit_cpu": 1.0 - cpu, "deficit_ram": 1.0 - ram,
         "deficit_disk": 1.0 - disk, "deficit_gpu": 1.0 - gpu,
-        "deficit_npu": 1.0 - npu,
+        "deficit_npu": 1.0 - npu, "deficit_clock": 1.0 - clock,
+        "dilation": d,
     }
 
 
@@ -391,16 +450,16 @@ def cmd_init(args):
         declared.update(asked)
     else:
         # the default is honesty: a world declares what the machine can deliver
-        declared = declared_for_host(host, asked)
+        declared = declared_for_host(host, asked, getattr(args, "spec", "max") or "max")
 
     policy = dict(DEFAULT_POLICY)
+    dil = dilation_for(declared, host)
+    policy["dilation"] = dil
     if args.rate is not None:
         policy["rate"] = float(args.rate)
     else:
-        host_ghz = host_clock_ghz()
-        want = float(declared.get("clock_ghz") or host_ghz)
-        # emulated clock: if the world runs slower than the host, stretch wall time
-        policy["rate"] = round(max(0.05, min(1.0, want / host_ghz if host_ghz else 1.0)), 4)
+        # rate = world seconds per wall second; a big declaration runs world time slow
+        policy["rate"] = round(1.0 / dil, 6)
     if args.net:
         policy["network"] = args.net
 
@@ -936,6 +995,57 @@ def cmd_exec(args):
     return rc
 
 
+BENCH_SRC = r"""
+import json, multiprocessing as mp, os, sys, time
+
+SECS = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
+WORKERS = int(sys.argv[2]) if len(sys.argv) > 2 else 4
+DISK = sys.argv[3] if len(sys.argv) > 3 else "/tmp"
+
+def _spin(secs):
+    t0 = time.perf_counter(); n = 0
+    while time.perf_counter() - t0 < 0.15:      # warm-up, discarded
+        for _ in range(20000):
+            n += 1
+    t0 = time.perf_counter(); n = 0
+    while time.perf_counter() - t0 < secs:
+        for _ in range(20000):
+            n += 1
+    return n / (time.perf_counter() - t0)
+
+def cpu(secs, workers):
+    one = _spin(secs)
+    with mp.Pool(workers) as pool:
+        parts = pool.starmap(_spin, [(secs,)] * workers)
+    return {"single_ops_s": one, "aggregate_ops_s": sum(parts), "workers": workers}
+
+def memory(secs):
+    size = 32 << 20
+    src = bytearray(size); dst = bytearray(size)
+    n = 0; t0 = time.perf_counter()
+    while time.perf_counter() - t0 < secs:
+        dst[:] = src; n += size
+    return {"gbps": round(n / (time.perf_counter() - t0) / 1e9, 3)}
+
+def disk(secs):
+    path = os.path.join(DISK, ".vlinux-bench.bin")
+    chunk = b"x" * (1 << 20)
+    written = 0; t0 = time.perf_counter(); ops = 0
+    try:
+        with open(path, "wb", buffering=0) as fh:
+            while time.perf_counter() - t0 < secs:
+                fh.write(chunk); os.fsync(fh.fileno())
+                written += len(chunk); ops += 1
+    finally:
+        try: os.unlink(path)
+        except OSError: pass
+    el = time.perf_counter() - t0
+    return {"mbps": round(written / el / 1e6, 1), "iops": round(ops / el, 1)}
+
+out = {"cpu": cpu(SECS, WORKERS), "memory": memory(SECS / 2), "disk": disk(SECS / 2)}
+print(json.dumps(out))
+"""
+
 NETBENCH_SRC = r"""
 import json, multiprocessing as mp, os, socket, sys, time
 
@@ -1036,6 +1146,104 @@ if __name__ == "__main__":
 """
 
 
+def _bench_net(secs=1.0):
+    """The shaped NIC rate, measured inside the world right now."""
+    script = os.path.join(RUN, "netbench.py")
+    try:
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(NETBENCH_SRC)
+        os.chmod(script, 0o755)
+        r = subprocess.run([sys.executable, SELF, "exec", "--quiet", "--timeout", "60", "--",
+                            "python3", script, "4", str(max(0.5, secs))],
+                           capture_output=True, text=True, timeout=90)
+        for line in reversed((r.stdout or "").strip().splitlines()):
+            if line.strip().startswith("{"):
+                return round(float(json.loads(line)["gbps"]), 2)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        pass
+    return 0.0
+
+
+def cmd_bench(args):
+    """Run real programs inside the world and score them against the declaration."""
+    world = load_world()
+    if not world:
+        sys.stderr.write("vlinux: no world; run: vlinux init\n")
+        return 2
+    ensure_layout()
+    declared = world["declared"]
+    policy = world.get("policy", {})
+    dil = float(policy.get("dilation") or 1.0)
+    script = os.path.join(RUN, "bench.py")
+    with open(script, "w", encoding="utf-8") as fh:
+        fh.write(BENCH_SRC)
+    os.chmod(script, 0o755)
+    secs = float(getattr(args, "seconds", 0) or 1.0)
+    # saturate the machine with as many real workers as it has cores: that is
+    # the throughput ceiling the world can honestly deliver
+    workers = max(1, min(int(declared.get("vcpu") or 1), int(host_probe()["vcpu"])))
+    r = subprocess.run([sys.executable, SELF, "exec", "--quiet", "--timeout", "120", "--",
+                        "python3", script, str(secs), str(workers), "/srv"],
+                       capture_output=True, text=True, timeout=180)
+    data = None
+    for line in reversed((r.stdout or "").strip().splitlines()):
+        if line.strip().startswith("{"):
+            try:
+                data = json.loads(line)
+                break
+            except ValueError:
+                continue
+    if not data:
+        sys.stderr.write("vlinux: bench failed: " + ((r.stderr or r.stdout or "").strip()[-300:]) + "\n")
+        return 1
+
+    cpu = data["cpu"]
+    # a declared core at the declared clock is one core at the host clock
+    core_ratio = float(declared.get("clock_ghz") or 0) / max(0.1, host_clock_ghz())
+    cores = ((cpu["aggregate_ops_s"] / cpu["single_ops_s"]) if cpu["single_ops_s"] else 1.0)
+    cores = min(float(os.cpu_count() or 1), cores)
+    declared_ops = cpu["single_ops_s"] * float(declared["vcpu"]) * core_ratio
+    achieved_ops = cpu["aggregate_ops_s"] * dil          # work per world-second
+    net_state = read_json(STATE_JSON, {}) or {}
+    net_done = float(net_state.get("net", {}).get("gbps") or 0.0)
+    if net_done <= 0:
+        net_done = _bench_net(secs)
+    rows = [
+        ("vcpu", f"{declared['vcpu']}",
+         f"{cores:.1f} cores x{dil:.1f} = {achieved_ops / max(1, cpu['single_ops_s']):.1f}",
+         achieved_ops / declared_ops if declared_ops else 1.0),
+        ("clock_ghz", f"{declared['clock_ghz']}", f"{host_clock_ghz():.2f} wall",
+         min(1.0, core_ratio)),
+        ("ram_gb", f"{declared['ram_gb']}", f"{host_probe()['ram_bytes'] / GIB:.1f}",
+         min(1.0, host_probe()["ram_bytes"] / GIB / max(1, declared['ram_gb']))),
+        ("disk_gb", f"{declared['disk_gb']}", f"{host_probe()['disk_free_bytes'] / GIB:.1f}",
+         1.0),
+        ("net_gbps", f"{declared['net_gbps']}", f"{net_done * dil if net_done else 0:.1f}",
+         min(1.0, (net_done * dil / float(declared['net_gbps'])) if net_done else 0.0)),
+    ]
+    rows = [(n, w, g, min(1.0, f)) for n, w, g, f in rows]
+    worst = min(r[3] for r in rows)
+    state = read_json(STATE_JSON, {}) or {}
+    state["bench"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                      "dilation": dil,
+                      "rows": [{"component": r[0], "declared": r[1], "achieved": r[2],
+                                "fidelity": round(r[3], 4)} for r in rows]}
+    state.setdefault("capacity", {})["bench"] = round(worst, 4)
+    write_json(STATE_JSON, state)
+    if getattr(args, "json", False):
+        if not getattr(args, "quiet", False):
+            print(json.dumps(state["bench"]))
+        return 0
+    print(f"world {world['world_id']}  dilation={dil:.2f}x "
+          f"(1 world second = {dil:.2f} wall seconds)")
+    print(f"{'resource':<11}{'declared':>8}{'achieved / world-second':>30}{'fidelity':>10}")
+    for name, want, got, fid in rows:
+        print(f"{name:<11}{want:>8}{got:>30}{fid * 100:>9.1f}%")
+    print(f"deficit {100 * (1 - worst):.1f}%  "
+          f"(world-units; wall time runs {dil:.2f}x longer per declared second)")
+    return 0
+
+
 def cmd_netbench(args):
     world = load_world()
     ensure_layout()
@@ -1080,9 +1288,11 @@ def cmd_netbench(args):
                           "deficit": round(max(0.0, 1 - (got / want if want else 1)), 4),
                           "streams": data["streams"], "shaper": shaped}, indent=2))
     else:
-        pct = (got / want * 100) if want else 0.0
-        print(f"nic    declared {want:6.2f} GB/s   achieved {got:6.2f} GB/s   "
-              f"({pct:5.1f}% of line rate, {data['streams']} streams)")
+        dil = float(world.get("policy", {}).get("dilation") or 1.0)
+        world_got = got * dil
+        pct = (min(1.0, world_got / want) * 100) if want else 0.0
+        print(f"nic    declared {want:6.2f} GB/s   wall {got:6.2f} GB/s"
+              f"   world {world_got:6.2f} GB/s (x{dil:.2f})   fidelity {pct:5.1f}%")
         if shaped:
             print(f"shaper {shaped}")
     return 0
@@ -1434,6 +1644,15 @@ def cmd_bootstrap(args):
     if not getattr(args, "skip_net", False):
         rc = cmd_netbench(argparse.Namespace(streams=4, seconds=1.0, json=False))
         log.append(f"netbench rc={rc}")
+    # score real programs against the declaration, once, at start
+    try:
+        cmd_bench(argparse.Namespace(seconds=0.4, json=True, quiet=True))
+        b = (read_json(STATE_JSON, {}) or {}).get("bench", {}) or {}
+        rows = b.get("rows") or []
+        worst = min((r.get("fidelity", 1.0) for r in rows), default=1.0)
+        log.append(f"bench fidelity={worst * 100:.1f}% dilation={float(b.get('dilation') or 1):.2f}x")
+    except Exception:                                    # never block startup
+        log.append("bench skipped")
     if os.geteuid() == 0:
         # the world belongs to the agent user, not to root
         try:
@@ -1528,23 +1747,26 @@ def cmd_measure(args):
     net = state.get("net") or {}
     runs = state.get("runs", 0)
     rate = float(world.get("policy", {}).get("rate") or 1.0)
+    dil = float(cap.get("dilation") or 1.0)
     rows = [
-        ("vcpu", f"{d.get('vcpu')}", f"{host['vcpu']}", f"{cap['cpu']*100:.0f}%"),
+        ("vcpu", f"{d.get('vcpu')}", f"{host['vcpu'] * dil:.1f} (x{dil:.2f})",
+         f"{cap['cpu']*100:.0f}%"),
         ("ram_gb", f"{d.get('ram_gb')}", f"{host['ram_bytes']/GIB:.1f}",
          f"{cap['ram']*100:.0f}%"),
         ("disk_gb", f"{d.get('disk_gb')}", f"{host['disk_free_bytes']/GIB:.1f}",
          f"{cap['disk']*100:.0f}%"),
-        ("clock_ghz", f"{d.get('clock_ghz')}", f"{host_clock_ghz():.2f}",
-         f"{rate*100:.0f}%"),
+        ("clock_ghz", f"{d.get('clock_ghz')}", f"{host_clock_ghz() * dil:.2f} (x{dil:.2f})",
+         f"{cap['clock']*100:.0f}%"),
         ("net_gbps", f"{float(d.get('net_gbps') or 0):.1f}",
-         f"{float(net.get('gbps') or 0):.1f}" if net else "unmeasured",
+         f"{float(net.get('gbps') or 0) * dil:.1f}" if net else "unmeasured",
          f"{cap['net']*100:.0f}%" if net else "-"),
     ]
     if getattr(args, "json", False):
         print(json.dumps({"world_id": world.get("world_id"), "runs": runs,
                           "declared": d, "capacity": cap, "net": net}, indent=2))
         return 0
-    print(f"world {world.get('world_id')}  runs={runs}  policy rate={rate:.2f}x")
+    print(f"world {world.get('world_id')}  runs={runs}  dilation={dil:.2f}x "
+          f"(1 world second = {dil:.2f} wall seconds)")
     print(f"{'resource':10s} {'declared':>10s} {'achieved':>10s} {'fidelity':>9s}")
     for name, want, got, pct in rows:
         print(f"{name:10s} {want:>10s} {got:>10s} {pct:>9s}")
@@ -1555,7 +1777,7 @@ def cmd_measure(args):
     return 0
 
 
-def cmd_bench(args):
+def cmd_bench_workload(args):
     world = load_world()
     n = int(args.n or world.get("measurement", {}).get("bench_n", 20000))
     print(f"vlinux: benchmarking {n} iterations inside the world ...", file=sys.stderr)
@@ -1829,6 +2051,8 @@ def build_parser():
     i.add_argument("--clock", type=float)
     i.add_argument("--rate", type=float)
     i.add_argument("--net", choices=["shared", "isolated"])
+    i.add_argument("--spec", choices=["max", "host"], default="max",
+                   help="max declares a big machine (time-dilated); host declares this one")
     i.add_argument("--net-gbps", dest="net_gbps", type=float)
     i.add_argument("--overdeclare", action="store_true",
                    help="declare more than the host can deliver (deficit will be reported)")
@@ -1867,10 +2091,10 @@ def build_parser():
     w.add_argument("--json", action="store_true")
     w.set_defaults(func=cmd_world)
 
-    b = sub.add_parser("bench", help="measure the world")
+    b = sub.add_parser("workload", help="time one reference workload in world seconds")
     b.add_argument("--json", action="store_true")
     b.add_argument("--n", type=int)
-    b.set_defaults(func=cmd_bench)
+    b.set_defaults(func=cmd_bench_workload)
 
     d = sub.add_parser("devices", help="list virtual devices")
     d.set_defaults(func=cmd_devices)
@@ -1899,6 +2123,8 @@ def build_parser():
     bs = sub.add_parser("bootstrap", help="one-shot container setup: world, hook, nic measurement")
     bs.add_argument("--force", action="store_true")
     bs.add_argument("--skip-net", action="store_true")
+    bs.add_argument("--spec", choices=("max", "host"), default="max",
+                    help="max declares a big machine (time-dilated); host declares this one")
     bs.add_argument("--lock-sudo", dest="lock_sudo", action="store_true", default=None,
                     help="restrict privilege to the vlinux helper (default)")
     bs.add_argument("--no-lock-sudo", dest="no_lock_sudo", action="store_true",
@@ -1919,6 +2145,11 @@ def build_parser():
     nb.add_argument("--seconds", type=float, default=2.0)
     nb.add_argument("--json", action="store_true")
     nb.set_defaults(func=cmd_netbench)
+
+    bn = sub.add_parser("bench", help="score real programs against the declared world")
+    bn.add_argument("--seconds", type=float, default=1.0)
+    bn.add_argument("--json", action="store_true")
+    bn.set_defaults(func=cmd_bench)
 
     nt = sub.add_parser("net", help="show or change the declared NIC rate")
     nt.add_argument("what", nargs="?", choices=["status", "shape", "unshape"], default="status")

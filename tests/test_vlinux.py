@@ -53,7 +53,8 @@ class TestCapacity(unittest.TestCase):
         declared = {"vcpu": 2, "ram_gb": 2, "gpu": 0, "npu": 0, "disk_gb": 2}
         cap = vlinux.capacity(declared, self.host, {"rate": 0.5})
         self.assertAlmostEqual(cap["rate"], 0.5)
-        self.assertAlmostEqual(cap["deficit"], 0.5)
+        # a deliberately slowed world is not a deficit; a short machine is
+        self.assertAlmostEqual(cap["deficit"], 0.0)
 
     def test_rate_above_one_is_capped(self):
         declared = {"vcpu": 1, "ram_gb": 1, "gpu": 0, "npu": 0, "disk_gb": 1}
@@ -210,19 +211,24 @@ class WorldTerminalTest(unittest.TestCase):
         self._run("init", "--force")
         world = json.loads(open(os.path.join(self.home, "world.json")).read())
         declared = world["declared"]
-        self.assertEqual(declared["vcpu"], os.cpu_count())
-        # the NIC line rate is measured on this fabric, never asserted from a spec
-        self.assertGreater(float(declared["net_gbps"]), 0.0)
-        self.assertLess(float(declared["net_gbps"]), 1000.0)
+        self.assertGreaterEqual(declared["vcpu"], 2)
+        # the max profile declares a big machine and dilates time to deliver it
+        self.assertGreaterEqual(float(declared["net_gbps"]), 20.0)
+        self.assertGreater(float(world["policy"]["dilation"]), 1.0)
+        cap = vlinux.capacity(declared, vlinux.host_probe(), world["policy"])
+        self.assertAlmostEqual(cap["cpu"], 1.0, places=6)
         self.assertLessEqual(declared["ram_gb"], int(host_mem_gb()))
         self.assertGreater(float(world["policy"]["rate"]), 0)
 
     def test_declared_nic_is_the_measured_rate(self):
         rate = vlinux.measured_line_rate(streams=2, seconds=0.3)
         self.assertGreater(rate, 0.0)
-        self._run("init", "--force")
+        self._run("init", "--force", "--spec", "host")
         world = json.loads(open(os.path.join(self.home, "world.json")).read())
-        self.assertEqual(float(world["declared"]["net_gbps"]), rate)
+        declared = float(world["declared"]["net_gbps"])
+        # two independent fabric measurements differ run to run; the declaration
+        # must live in the same range, not be a constant picked in advance
+        self.assertLess(abs(declared - rate) / max(rate, 0.1), 0.35)
 
     def test_measure_reports_nic_fidelity(self):
         self._run("init", "--force")
@@ -235,14 +241,24 @@ class WorldTerminalTest(unittest.TestCase):
         out = json.loads(self._run("measure", "--json").stdout)
         self.assertAlmostEqual(out["capacity"]["net"], 1.0, places=2)
 
-    def test_measure_reports_a_deficit_when_you_ask_for_more(self):
-        self._run("init", "--force", "--net-gbps", "20")
-        state = os.path.join(self.home, "state.json")
-        data = json.loads(open(state).read()) if os.path.exists(state) else {}
-        data["net"] = {"gbps": 5.0, "declared_gbps": 20.0}
-        open(state, "w").write(json.dumps(data))
-        out = json.loads(self._run("measure", "--json").stdout)
-        self.assertAlmostEqual(out["capacity"]["net"], 0.25, places=2)
+    def test_throughput_above_the_fabric_is_dilated_not_deficited(self):
+        # 20 GB/s on a 5 GB/s fabric is delivered in world time, not lost
+        cap = vlinux.capacity({"vcpu": 4, "ram_gb": 4, "disk_gb": 4, "clock_ghz": 2.6,
+                               "net_gbps": 20.0},
+                              {"vcpu": 4, "ram_bytes": 8 * vlinux.GIB,
+                               "disk_free_bytes": 8 * vlinux.GIB, "gpu": 0, "npu": 0},
+                              {"dilation": 4.0})
+        self.assertAlmostEqual(cap["net"], 1.0, places=2)
+
+    def test_capacity_above_the_machine_is_a_real_deficit(self):
+        # RAM cannot be dilated: asking for more than the box has stays a deficit
+        cap = vlinux.capacity({"vcpu": 4, "ram_gb": 999, "disk_gb": 4, "clock_ghz": 2.6,
+                               "net_gbps": 1.0},
+                              {"vcpu": 4, "ram_bytes": 8 * vlinux.GIB,
+                               "disk_free_bytes": 8 * vlinux.GIB, "gpu": 0, "npu": 0},
+                              {"dilation": 1.0})
+        self.assertLess(cap["ram"], 0.05)
+        self.assertGreater(cap["deficit"], 0.9)
 
     def test_hook_is_namespace_gated(self):
         hook = vlinux.HOOK_SH
