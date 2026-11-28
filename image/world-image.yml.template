@@ -1,3 +1,6 @@
+# Install as .github/workflows/world-image.yml once a token with the `workflow`
+# scope is available; it builds and publishes the world image on every push.
+
 name: world-image
 
 # Builds the world image: the official agent-server with the vlinux terminal
