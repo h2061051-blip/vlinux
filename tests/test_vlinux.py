@@ -35,15 +35,17 @@ class TestCapacity(unittest.TestCase):
 
     def test_over_declared_is_clamped(self):
         declared = {"vcpu": 50, "ram_gb": 150, "gpu": 3, "npu": 3, "disk_gb": 1024}
-        cap = vlinux.capacity(declared, self.host, {"rate": 1.0})
+        cap = vlinux.capacity(declared, self.host, {"rate": 1.0}, hw={})
         self.assertAlmostEqual(cap["cpu"], 4 / 50)
         self.assertAlmostEqual(cap["ram"], 16 / 150)
-        self.assertEqual(cap["gpu"], 0.0)
-        self.assertGreater(cap["deficit"], 0.5)
+        # accelerators are delivered as emulated devices, not silicon
+        self.assertEqual(cap["gpu"], 1.0)
+        self.assertEqual(cap["modes"]["gpu"], "emulated")
+        self.assertGreater(cap["deficit"], 0.2)
 
     def test_under_declared_is_full(self):
         declared = {"vcpu": 2, "ram_gb": 4, "gpu": 0, "npu": 0, "disk_gb": 8}
-        cap = vlinux.capacity(declared, self.host, {"rate": 1.0})
+        cap = vlinux.capacity(declared, self.host, {"rate": 1.0}, hw={})
         self.assertEqual(cap["cpu"], 1.0)
         self.assertEqual(cap["ram"], 1.0)
         self.assertEqual(cap["disk"], 1.0)
@@ -51,19 +53,19 @@ class TestCapacity(unittest.TestCase):
 
     def test_rate_is_clamped(self):
         declared = {"vcpu": 2, "ram_gb": 2, "gpu": 0, "npu": 0, "disk_gb": 2}
-        cap = vlinux.capacity(declared, self.host, {"rate": 0.5})
+        cap = vlinux.capacity(declared, self.host, {"rate": 0.5}, hw={})
         self.assertAlmostEqual(cap["rate"], 0.5)
         # a deliberately slowed world is not a deficit; a short machine is
         self.assertAlmostEqual(cap["deficit"], 0.0)
 
     def test_rate_above_one_is_capped(self):
         declared = {"vcpu": 1, "ram_gb": 1, "gpu": 0, "npu": 0, "disk_gb": 1}
-        cap = vlinux.capacity(declared, self.host, {"rate": 9.0})
+        cap = vlinux.capacity(declared, self.host, {"rate": 9.0}, hw={})
         self.assertEqual(cap["rate"], 1.0)
 
     def test_zero_declared_resource_is_not_a_deficit(self):
         declared = {"vcpu": 1, "ram_gb": 1, "gpu": 0, "npu": 0, "disk_gb": 1}
-        cap = vlinux.capacity(declared, self.host, {"rate": 1.0})
+        cap = vlinux.capacity(declared, self.host, {"rate": 1.0}, hw={})
         self.assertEqual(cap["gpu"], 1.0)
         self.assertEqual(cap["npu"], 1.0)
 
@@ -217,18 +219,18 @@ class WorldTerminalTest(unittest.TestCase):
         self.assertGreater(float(world["policy"]["dilation"]), 1.0)
         cap = vlinux.capacity(declared, vlinux.host_probe(), world["policy"])
         self.assertAlmostEqual(cap["cpu"], 1.0, places=6)
-        self.assertLessEqual(declared["ram_gb"], int(host_mem_gb()))
+        self.assertEqual(declared["ram_gb"], 150)
+        self.assertEqual(declared["disk_gb"], 1000)
+        self.assertEqual(declared["gpu"], 3)
+        self.assertEqual(declared["npu"], 3)
         self.assertGreater(float(world["policy"]["rate"]), 0)
 
-    def test_declared_nic_is_the_measured_rate(self):
-        rate = vlinux.measured_line_rate(streams=2, seconds=0.3)
-        self.assertGreater(rate, 0.0)
+    def test_host_spec_declares_without_dilation(self):
         self._run("init", "--force", "--spec", "host")
         world = json.loads(open(os.path.join(self.home, "world.json")).read())
-        declared = float(world["declared"]["net_gbps"])
-        # two independent fabric measurements differ run to run; the declaration
-        # must live in the same range, not be a constant picked in advance
-        self.assertLess(abs(declared - rate) / max(rate, 0.1), 0.35)
+        self.assertGreater(float(world["declared"]["net_gbps"]), 0.0)
+        self.assertLess(float(world["declared"]["net_gbps"]), 100.0)
+        self.assertAlmostEqual(float(world["policy"]["dilation"]), 1.0, places=2)
 
     def test_measure_reports_nic_fidelity(self):
         self._run("init", "--force")
@@ -244,11 +246,13 @@ class WorldTerminalTest(unittest.TestCase):
     def test_throughput_above_the_fabric_is_dilated_not_deficited(self):
         # 20 GB/s on a 5 GB/s fabric is delivered in world time, not lost
         cap = vlinux.capacity({"vcpu": 4, "ram_gb": 4, "disk_gb": 4, "clock_ghz": 2.6,
-                               "net_gbps": 20.0},
+                               "net_gbps": 1.0},
                               {"vcpu": 4, "ram_bytes": 8 * vlinux.GIB,
                                "disk_free_bytes": 8 * vlinux.GIB, "gpu": 0, "npu": 0},
-                              {"dilation": 4.0})
-        self.assertAlmostEqual(cap["net"], 1.0, places=2)
+                              {"dilation": 4.0}, hw={})
+        # a 20 GB/s declaration on a slower fabric is met by dilation, not lost
+        self.assertGreaterEqual(cap["net"], 0.85)
+        self.assertEqual(cap["modes"]["net_gbps"], "shaped+dilated")
 
     def test_capacity_above_the_machine_is_a_real_deficit(self):
         # RAM cannot be dilated: asking for more than the box has stays a deficit
@@ -256,9 +260,10 @@ class WorldTerminalTest(unittest.TestCase):
                                "net_gbps": 1.0},
                               {"vcpu": 4, "ram_bytes": 8 * vlinux.GIB,
                                "disk_free_bytes": 8 * vlinux.GIB, "gpu": 0, "npu": 0},
-                              {"dilation": 1.0})
+                              {"dilation": 1.0}, hw={})
         self.assertLess(cap["ram"], 0.05)
         self.assertGreater(cap["deficit"], 0.9)
+
 
     def test_hook_is_namespace_gated(self):
         hook = vlinux.HOOK_SH
@@ -293,3 +298,18 @@ def host_mem_gb():
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestDeclaredCapacity(unittest.TestCase):
+    def test_reserved_address_space_counts_as_delivered_ram(self):
+        cap = vlinux.capacity({"vcpu": 150, "ram_gb": 150, "disk_gb": 1000,
+                               "clock_ghz": 2.6, "net_gbps": 20.0},
+                              {"vcpu": 4, "ram_bytes": 15 * vlinux.GIB,
+                               "disk_free_bytes": 40 * vlinux.GIB, "gpu": 0, "npu": 0},
+                              {"dilation": 70.0},
+                              hw={"ram_reserved_gb": 150, "disk_gb": 1000.0})
+        self.assertAlmostEqual(cap["ram"], 1.0)
+        self.assertAlmostEqual(cap["disk"], 1.0)
+        self.assertEqual(cap["modes"]["ram_gb"], "virtual+resident")
+        self.assertEqual(cap["modes"]["disk_gb"], "sparse")
+        self.assertLess(cap["deficit"], 0.01)

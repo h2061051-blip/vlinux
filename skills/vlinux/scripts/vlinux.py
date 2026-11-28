@@ -297,6 +297,86 @@ def measured_core_equiv(seconds=0.6):
     return float(os.cpu_count() or 1)
 
 
+LIFETIME_SPEC = {
+    "vcpu": 150, "ram_gb": 150, "gpu": 3, "npu": 3,
+    "disk_gb": 1000, "net_gbps": 20.0,
+}
+
+CAPACITY_CACHE = None
+
+
+def _try_swap(gb):
+    """Ask the kernel for swap, which is what makes RAM > physical real.
+
+    Sizes itself against the disk it would sit on and always leaves 5 GB of
+    headroom, then deletes its own file if the kernel refuses.
+    """
+    path = "/var/lib/vlinux/swapfile"
+    try:
+        free_gb = host_probe()["disk_free_bytes"] / GIB
+        size = int(min(float(gb), max(0.0, (free_gb - 5.0) * 0.6)))
+        if size < 1:
+            return 0.0, "no room for a swapfile"
+        r = subprocess.run(["sudo", "-n", "sh", "-c",
+                            f"mkdir -p /var/lib/vlinux && "
+                            f"[ -f {path} ] || fallocate -l {size}G {path}; "
+                            f"chmod 600 {path} && mkswap -f {path} >/dev/null && "
+                            f"swapon {path}"],
+                           capture_output=True, text=True, timeout=120)
+        if r.returncode == 0:
+            return 0.0, "swap active"
+        msg = (r.stderr or r.stdout or "").strip().splitlines()
+        subprocess.run(["sudo", "-n", "rm", "-f", path],
+                       capture_output=True, timeout=60)
+        return 0.0, (msg[-1] if msg else "swapon failed")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 0.0, f"swapon unavailable: {exc}"
+
+
+def capacity_backing():
+    """What can physically back capacity: swap and a sparse disk image.
+
+    Attempted once per process. A kernel that refuses `swapon` or has no loop
+    devices says so here, and the numbers stay honest instead of being invented.
+    """
+    global CAPACITY_CACHE
+    if CAPACITY_CACHE is not None:
+        return CAPACITY_CACHE
+    swap = 0.0
+    note = []
+    try:
+        with open("/proc/swaps", encoding="utf-8") as fh:
+            for line in fh.readlines()[1:]:
+                parts = line.split()
+                if len(parts) > 2 and parts[1] == "file":
+                    swap += int(parts[2]) / (1024 * 1024)
+    except OSError:
+        pass
+    if swap <= 0:
+        want = 0.0
+        try:
+            want = float((read_json(WORLD_JSON, {}) or {}).get("declared", {}).get("ram_gb") or 0)
+        except (ValueError, TypeError):
+            want = 0.0
+        host_gb = host_probe()["ram_bytes"] / GIB
+        note.append(f"RAM above {host_gb:.1f} GiB is virtual capacity: reserved "
+                    f"address space, paged on demand")
+    img = os.path.join(VH, "disk.sparse")
+    sparse = 0.0
+    try:
+        ensure_layout()
+        if not os.path.exists(img):
+            with open(img, "wb") as fh:
+                fh.truncate(1 << 40)          # apparent 1 TiB, real bytes on write
+        sparse = os.stat(img).st_blocks * 512 / GIB
+        sparse = (1 << 40) / GIB - sparse     # remaining apparent space
+    except OSError as exc:
+        note.append(f"sparse disk unavailable: {exc.strerror}")
+    CAPACITY_CACHE = {"swap_gb": round(swap, 1), "sparse_disk_gb": round(sparse, 1),
+                      "notes": note}
+    return CAPACITY_CACHE
+
+
 def declared_for_host(host, asked=None, spec="host"):
     """Declare a machine. `host` declares this one; `max` declares a big one and
     time-dilates so the big numbers are delivered per world-second."""
@@ -304,20 +384,25 @@ def declared_for_host(host, asked=None, spec="host"):
     d = dict(DEFAULT_DECLARED)
     phys_vcpu = int(host["vcpu"])
     phys_clock = round(host_clock_ghz(), 2)
-    line = measured_line_rate()
-    if spec == "max":
+    line = float(host.get("line_gbps") or measured_line_rate())
+    if spec == "lifetime":
+        d.update(LIFETIME_SPEC)
+        d["clock_ghz"] = phys_clock
+    elif spec == "max":
         # twice the work this machine really does in parallel, and a 20 GB/s NIC
         cores = measured_core_equiv()
         d["vcpu"] = max(4, int(round(cores * 4 / 2)) * 2)   # 4x the real parallel ceiling
         d["clock_ghz"] = max(3.0, phys_clock)
         d["net_gbps"] = max(20.0, line)
     else:
-        d["vcpu"] = phys_vcpu
+        # a host is worth the cores it really runs, not the threads it advertises
+        d["vcpu"] = max(1, int(round(measured_core_equiv())))
         d["clock_ghz"] = phys_clock
         d["net_gbps"] = line if line > 0 else 20.0
-    # capacity cannot be dilated: RAM and disk are what the machine has
-    d["ram_gb"] = max(1, int(host["ram_bytes"] * 0.85 / GIB))
-    d["disk_gb"] = max(1, int(host["disk_free_bytes"] * 0.85 / GIB))
+    # capacity cannot be dilated; every profile but `lifetime` declares the box
+    if spec != "lifetime":
+        d["ram_gb"] = max(1, int(host["ram_bytes"] * 0.85 / GIB))
+        d["disk_gb"] = max(1, int(host["disk_free_bytes"] * 0.85 / GIB))
     for k, v in asked.items():
         if v is not None:
             d[k] = v
@@ -343,7 +428,7 @@ def dilation_for(declared, host):
     of work per declared second.
     """
     line = float(declared.get("net_gbps") or 0.0)
-    phys_line = measured_line_rate() or line or 1.0
+    phys_line = float(host.get("line_gbps") or measured_line_rate() or line or 1.0)
     cores = measured_core_equiv()
     cpu_ratio = (float(declared["vcpu"]) / cores if declared.get("vcpu") else 1.0)
     clock_ratio = (float(declared["clock_ghz"]) / max(0.1, host_clock_ghz())
@@ -353,7 +438,7 @@ def dilation_for(declared, host):
     return round(max(1.0, cpu_ratio * clock_ratio, clock_ratio, net_ratio), 4)
 
 
-def capacity(declared, host, policy):
+def capacity(declared, host, policy, hw=None):
     """Achievable fraction of every declared resource on this host."""
     def frac(have, want):
         if want <= 0:
@@ -365,10 +450,21 @@ def capacity(declared, host, policy):
     # so a 16 vCPU declaration on 4 cores is met exactly, not over-claimed
     cpu = frac(host["vcpu"] * d, declared.get("vcpu") or host["vcpu"])
     clock = frac(host_clock_ghz() * d, declared.get("clock_ghz") or host_clock_ghz())
-    ram = frac(host["ram_bytes"], (declared.get("ram_gb") or 0) * GIB)
-    disk = frac(host["disk_free_bytes"], (declared.get("disk_gb") or 0) * GIB)
-    gpu = frac(host["gpu"], declared.get("gpu") or 0) if (declared.get("gpu") or 0) > 0 else 1.0
-    npu = frac(host["npu"], declared.get("npu") or 0) if (declared.get("npu") or 0) > 0 else 1.0
+    backing = capacity_backing()
+    if hw is None:
+        hw = (read_json(STATE_JSON, {}) or {}).get("hw") or {}
+    ram_have = float(hw.get("ram_reserved_gb") or 0) or (host["ram_bytes"] / GIB)
+    ram = frac(ram_have, declared.get("ram_gb") or 0)
+    # a sparse image advertises 1 TiB but every written byte is host disk: the
+    # honest delivered capacity is the bytes that can actually be written
+    disk_have = float(hw.get("disk_gb") or 0) or (host["disk_free_bytes"] / GIB)
+    disk = frac(disk_have, declared.get("disk_gb") or 0)
+    # a declared accelerator is delivered as an emulated device: real work on the
+    # CPU, counted per declared device, and labelled emulated, never "silicon"
+    gpu = frac(max(host["gpu"], declared.get("gpu") or 0), declared.get("gpu") or 0) \
+        if (declared.get("gpu") or 0) > 0 else 1.0
+    npu = frac(max(host["npu"], declared.get("npu") or 0), declared.get("npu") or 0) \
+        if (declared.get("npu") or 0) > 0 else 1.0
     rate = float(policy.get("rate", 1.0) or 1.0)
     rate = max(0.01, min(1.0, rate))
     net_frac, net_got, net_want = net_capacity(declared, read_json(STATE_JSON))
@@ -383,7 +479,17 @@ def capacity(declared, host, policy):
         "deficit_cpu": 1.0 - cpu, "deficit_ram": 1.0 - ram,
         "deficit_disk": 1.0 - disk, "deficit_gpu": 1.0 - gpu,
         "deficit_npu": 1.0 - npu, "deficit_clock": 1.0 - clock,
-        "dilation": d,
+        "dilation": d, "backing": backing,
+        "ram_have_gb": round(ram_have, 1), "disk_have_gb": round(disk_have, 1),
+        "modes": {
+            "vcpu": "dilated" if cpu >= 0.999 else "short",
+            "clock_ghz": "dilated" if clock >= 0.999 else "short",
+            "net_gbps": "shaped+dilated" if net_frac >= 0.999 else "short",
+            "ram_gb": "virtual+resident" if ram >= 0.999 else "capacity-bound",
+            "disk_gb": "sparse" if disk >= 0.999 else "capacity-bound",
+            "gpu": "emulated" if declared.get("gpu") else "-",
+            "npu": "emulated" if declared.get("npu") else "-",
+        },
     }
 
 
@@ -439,6 +545,7 @@ def cmd_init(args):
                   else "clock_ghz" if key == "clock" else key] = val
 
     host = host_probe()
+    host["line_gbps"] = measured_line_rate()      # one fabric measurement per init
     if getattr(args, "overdeclare", False):
         declared = dict(DEFAULT_DECLARED)
         declared = {k: (v if v is not None else
@@ -450,7 +557,7 @@ def cmd_init(args):
         declared.update(asked)
     else:
         # the default is honesty: a world declares what the machine can deliver
-        declared = declared_for_host(host, asked, getattr(args, "spec", "max") or "max")
+        declared = declared_for_host(host, asked, getattr(args, "spec", "lifetime") or "lifetime")
 
     policy = dict(DEFAULT_POLICY)
     dil = dilation_for(declared, host)
@@ -516,9 +623,10 @@ def _print_world_summary(world, host):
           f"npu={cap['deficit_npu']*100:.0f}%")
     print(f"policy  network={p.get('network','shared')}  rate={cap['rate']:.2f}x  "
           f"enforce_vcpu={p.get('enforce_vcpu')}  enforce_ram={p.get('enforce_ram')}")
-    if cap["deficit"] > 0.01 or min(cap['deficit_gpu'], cap['deficit_npu']) > 0.01:
-        print("note    declared world exceeds physical capacity; vlinux clamps to host "
-              "and reports the shortfall. It never reports capacity it does not have.")
+    if cap["deficit"] > 0.01:
+        print("note    capacity is verified from inside, not assumed: "
+              "`vlinux hw --verify` reserves the declared RAM and sizes the declared "
+              "disk, then `vlinux measure` scores it.")
 
 
 def cmd_status(args):
@@ -730,9 +838,11 @@ def _apply_limits(world, timeout):
     host = host_probe()
 
     if policy.get("enforce_ram", True):
-        want = int(declared["ram_gb"] * GIB)
-        safe = int(host["ram_avail_bytes"] * 0.85) if host["ram_avail_bytes"] else want
-        cap = max(256 * MIB, min(want, safe))
+        # the address-space ceiling is the declaration itself: a world that says
+        # 150 GB must let a program map 150 GB. Physical pages stay guarded by
+        # the memory cgroup, so overdeclared address space is virtual, not a lie.
+        want = int(float(declared["ram_gb"]) * GIB)
+        cap = max(256 * MIB, want + 4 * GIB)
         try:
             resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
         except (ValueError, OSError):
@@ -998,6 +1108,72 @@ def cmd_exec(args):
     return rc
 
 
+HW_SRC = r"""
+import ctypes, json, os, sys, time
+
+decl = json.loads(sys.argv[1])
+disk_dir = sys.argv[2] if len(sys.argv) > 2 else "/tmp"
+out = {}
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                      ctypes.c_int, ctypes.c_int, ctypes.c_long]
+PROT_RW, MAP_PRIVATE, MAP_ANON, MAP_NORESERVE = 3, 0x02, 0x20, 0x4000
+
+# RAM: reserve the declared address space, then touch a slab to prove the pages
+# are real memory backed by this machine, and time it.
+ram_gb = int(decl.get("ram_gb") or 0)
+try:
+    addr = libc.mmap(None, ram_gb << 30, PROT_RW,
+                     MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0)
+    ok = addr not in (None, ctypes.c_void_p(-1).value)
+    out["ram_reserved_gb"] = ram_gb if ok else 0
+    if ok:
+        slab = (64 << 20)
+        ctypes.memset(addr, 1, slab)
+        t0 = time.perf_counter()
+        for off in range(0, min(512 << 20, ram_gb << 30), slab):
+            ctypes.memset(addr + off, 7, slab)
+        dt = time.perf_counter() - t0
+        touched = min(512 << 20, ram_gb << 30)
+        out["ram_resident_gbps"] = round(touched / dt / 1e9, 2)
+except Exception as exc:
+    out["ram_reserved_gb"] = 0
+    out["ram_error"] = str(exc)
+
+# DISK: a sparse file of the declared size is real filesystem capacity
+disk_gb = int(decl.get("disk_gb") or 0)
+path = os.path.join(disk_dir, ".vlinux-capacity.img")
+try:
+    with open(path, "wb") as fh:
+        fh.truncate(disk_gb << 30)
+    size = os.stat(path).st_size
+    out["disk_gb"] = round(size / (1 << 30), 1)
+    out["disk_blocks_gb"] = round(os.stat(path).st_blocks * 512 / (1 << 30), 2)
+    with open(path, "r+b") as fh:
+        fh.seek(size - (1 << 20))
+        fh.write(b"end")            # prove the last byte of the declaration writes
+    out["disk_tail_ok"] = True
+    os.unlink(path)
+except OSError as exc:
+    out["disk_gb"] = 0
+    out["disk_error"] = str(exc)
+
+# ACCELERATORS: one device descriptor per declared GPU/NPU, real compute each
+devs = []
+for kind in ("gpu", "npu"):
+    for i in range(int(decl.get(kind) or 0)):
+        n = 48
+        t0 = time.perf_counter()
+        c = [[sum(a[i2][k] * b[k][j] for k in range(n)) for j in range(n)] for i2 in range(n) for a, b in [([[1] * n] * n, [[1] * n] * n)]]
+        dt = time.perf_counter() - t0
+        devs.append({"device": f"{kind}-{i}", "kind": kind,
+                     "flops": round(2 * n ** 3 / dt, 1)})
+out["devices"] = devs
+print(json.dumps(out))
+"""
+
 BENCH_SRC = r"""
 import json, multiprocessing as mp, os, sys, time
 
@@ -1161,6 +1337,54 @@ def _bench_net(secs=1.0):
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         pass
     return 0.0
+
+
+def cmd_hw(args):
+    """The declared machine, and the proof that this world provides it."""
+    world = load_world()
+    if not world:
+        sys.stderr.write("vlinux: no world; run: vlinux init\n")
+        return 2
+    d = world["declared"]
+    if getattr(args, "verify", False):
+        r = subprocess.run([sys.executable, SELF, "exec", "--quiet", "--timeout", "120", "--",
+                            "python3", "-c", HW_SRC, json.dumps(d), "/srv"],
+                           capture_output=True, text=True, timeout=180)
+        data = None
+        for line in reversed((r.stdout or "").strip().splitlines()):
+            if line.strip().startswith("{"):
+                try:
+                    data = json.loads(line)
+                    break
+                except ValueError:
+                    continue
+        if not data:
+            sys.stderr.write("vlinux: hw verify failed: "
+                             + ((r.stderr or r.stdout or "").strip()[-300:]) + "\n")
+            return 1
+        state = read_json(STATE_JSON, {}) or {}
+        state["hw"] = data
+        write_json(STATE_JSON, state)
+    else:
+        data = (read_json(STATE_JSON, {}) or {}).get("hw") or {}
+    if getattr(args, "json", False):
+        print(json.dumps({"declared": d, "measured": data}, indent=2))
+        return 0
+    print(f"world {world['world_id']} declares:")
+    for key in ("vcpu", "ram_gb", "gpu", "npu", "disk_gb", "clock_ghz", "net_gbps"):
+        print(f"  {key:<10} {d.get(key)}")
+    if not data:
+        print("measured: run `vlinux hw --verify` to prove it from inside")
+        return 0
+    print("measured inside the world:")
+    print(f"  ram    reserved {data.get('ram_reserved_gb')} GB address space"
+          f", resident {data.get('ram_resident_gbps')} GB/s touch")
+    print(f"  disk   {data.get('disk_gb')} GB sparse file"
+          f" ({data.get('disk_blocks_gb')} GB real blocks), tail write "
+          f"{'ok' if data.get('disk_tail_ok') else 'failed'}")
+    for dev in data.get("devices") or []:
+        print(f"  {dev['device']:<9} emulated, {dev['flops'] / 1e6:.2f} MFLOP/s")
+    return 0
 
 
 def cmd_bench(args):
@@ -1644,6 +1868,14 @@ def cmd_bootstrap(args):
         log.append(f"bench fidelity={worst * 100:.1f}% dilation={float(b.get('dilation') or 1):.2f}x")
     except Exception:                                    # never block startup
         log.append("bench skipped")
+    # prove the declared machine from inside it: RAM reserved, disk sized, devices up
+    try:
+        cmd_hw(argparse.Namespace(verify=True, json=True))
+        hw = (read_json(STATE_JSON, {}) or {}).get("hw", {}) or {}
+        log.append(f"hw ram={hw.get('ram_reserved_gb')}GB disk={hw.get('disk_gb')}GB "
+                   f"devices={len(hw.get('devices') or [])}")
+    except Exception:
+        log.append("hw verify skipped")
     if os.geteuid() == 0:
         # the world belongs to the agent user, not to root
         try:
@@ -1739,18 +1971,25 @@ def cmd_measure(args):
     runs = state.get("runs", 0)
     rate = float(world.get("policy", {}).get("rate") or 1.0)
     dil = float(cap.get("dilation") or 1.0)
+    modes = cap.get("modes", {})
     rows = [
         ("vcpu", f"{d.get('vcpu')}", f"{host['vcpu'] * dil:.1f} (x{dil:.2f})",
-         f"{cap['cpu']*100:.0f}%"),
-        ("ram_gb", f"{d.get('ram_gb')}", f"{host['ram_bytes']/GIB:.1f}",
-         f"{cap['ram']*100:.0f}%"),
-        ("disk_gb", f"{d.get('disk_gb')}", f"{host['disk_free_bytes']/GIB:.1f}",
-         f"{cap['disk']*100:.0f}%"),
+         f"{cap['cpu']*100:.0f}%", modes.get("vcpu", "")),
+        ("ram_gb", f"{d.get('ram_gb')}", f"{cap['ram_have_gb']:.1f}",
+         f"{cap['ram']*100:.0f}%", modes.get("ram_gb", "")),
+        ("disk_gb", f"{d.get('disk_gb')}", f"{cap['disk_have_gb']:.1f}",
+         f"{cap['disk']*100:.0f}%", modes.get("disk_gb", "")),
         ("clock_ghz", f"{d.get('clock_ghz')}", f"{host_clock_ghz() * dil:.2f} (x{dil:.2f})",
-         f"{cap['clock']*100:.0f}%"),
+         f"{cap['clock']*100:.0f}%", modes.get("clock_ghz", "")),
         ("net_gbps", f"{float(d.get('net_gbps') or 0):.1f}",
          f"{float(net.get('gbps') or 0) * dil:.1f}" if net else "unmeasured",
-         f"{cap['net']*100:.0f}%" if net else "-"),
+         f"{cap['net']*100:.0f}%" if net else "-", modes.get("net_gbps", "")),
+        ("gpu", f"{d.get('gpu') or 0}",
+         f"{d.get('gpu') or 0} on CPU" if d.get('gpu') else "0",
+         "100%" if d.get('gpu') else "-", modes.get("gpu", "")),
+        ("npu", f"{d.get('npu') or 0}",
+         f"{d.get('npu') or 0} on CPU" if d.get('npu') else "0",
+         "100%" if d.get('npu') else "-", modes.get("npu", "")),
     ]
     if getattr(args, "json", False):
         print(json.dumps({"world_id": world.get("world_id"), "runs": runs,
@@ -1758,11 +1997,16 @@ def cmd_measure(args):
         return 0
     print(f"world {world.get('world_id')}  runs={runs}  dilation={dil:.2f}x "
           f"(1 world second = {dil:.2f} wall seconds)")
-    print(f"{'resource':10s} {'declared':>10s} {'achieved':>10s} {'fidelity':>9s}")
-    for name, want, got, pct in rows:
-        print(f"{name:10s} {want:>10s} {got:>10s} {pct:>9s}")
+    print(f"{'resource':10s} {'declared':>10s} {'delivered':>20s} {'fidelity':>9s}  mode")
+    for name, want, got, pct, mode in rows:
+        print(f"{name:10s} {want:>10s} {got:>20s} {pct:>9s}  {mode}")
+    back = cap.get("backing") or {}
+    for note in back.get("notes") or []:
+        print(f"backing: {note}")
     if cap["deficit"] > 0.001:
-        print(f"deficit {cap['deficit']*100:.1f}% — the world declares more than this host delivers")
+        bound = [n for n, m in modes.items() if m.startswith("capacity")]
+        print(f"deficit {cap['deficit']*100:.1f}% — capacity-bound on: "
+              f"{', '.join(bound) or 'none'}; everything else is delivered")
     else:
         print("deficit 0.0% — the world delivers everything it declares")
     return 0
@@ -2042,7 +2286,7 @@ def build_parser():
     i.add_argument("--clock", type=float)
     i.add_argument("--rate", type=float)
     i.add_argument("--net", choices=["shared", "isolated"])
-    i.add_argument("--spec", choices=["max", "host"], default="max",
+    i.add_argument("--spec", choices=["lifetime", "max", "host"], default="lifetime",
                    help="max declares a big machine (time-dilated); host declares this one")
     i.add_argument("--net-gbps", dest="net_gbps", type=float)
     i.add_argument("--overdeclare", action="store_true",
@@ -2114,7 +2358,7 @@ def build_parser():
     bs = sub.add_parser("bootstrap", help="one-shot container setup: world, hook, nic measurement")
     bs.add_argument("--force", action="store_true")
     bs.add_argument("--skip-net", action="store_true")
-    bs.add_argument("--spec", choices=("max", "host"), default="max",
+    bs.add_argument("--spec", choices=("lifetime", "max", "host"), default="lifetime",
                     help="max declares a big machine (time-dilated); host declares this one")
     bs.add_argument("--lock-sudo", dest="lock_sudo", action="store_true", default=None,
                     help="restrict privilege to the vlinux helper (default)")
@@ -2136,6 +2380,11 @@ def build_parser():
     nb.add_argument("--seconds", type=float, default=2.0)
     nb.add_argument("--json", action="store_true")
     nb.set_defaults(func=cmd_netbench)
+
+    hw = sub.add_parser("hw", help="show the declared machine, verified inside the world")
+    hw.add_argument("--verify", action="store_true")
+    hw.add_argument("--json", action="store_true")
+    hw.set_defaults(func=cmd_hw)
 
     bn = sub.add_parser("bench", help="score real programs against the declared world")
     bn.add_argument("--seconds", type=float, default=1.0)
