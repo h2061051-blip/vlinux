@@ -91,6 +91,24 @@ DEFAULT_POLICY = {
     "mask_host_paths": True,
 }
 
+SH_WRAPPER = r"""#!/bin/dash
+# vlinux: a host `sh -c` re-executes inside the world. Scripts run native.
+[ -e /etc/vlinux/disabled ] && exec /bin/dash "$@"
+[ "$(id -u)" = 0 ] && exec /bin/dash "$@"
+[ -n "${VLINUX_DEPTH-}" ] && [ "${VLINUX_DEPTH:-0}" -ge 1 ] && exec /bin/dash "$@"
+case "${1-}" in -c) ;; *) exec /bin/dash "$@" ;; esac
+if [ -r /etc/vlinux/host-mntns ]; then
+  _h=$(cat /etc/vlinux/host-mntns 2>/dev/null)
+  _c=$(readlink /proc/self/ns/mnt 2>/dev/null)
+  [ "$_h" = "$_c" ] || exec /bin/dash "$@"
+else
+  exec /bin/dash "$@"
+fi
+VLINUX_DEPTH=1
+export VLINUX_DEPTH
+exec timeout "${VLINUX_WRAP_TIMEOUT:-20}" /usr/local/bin/vlinux exec -- /bin/dash "$@"
+"""
+
 MASK_PATHS = [
     "/var/lib/containerd",
     "/var/lib/docker",
@@ -554,7 +572,7 @@ def _install_iproute2(timeout=120):
 
 def shape_loopback(gbps, latency_ms=20):
     """Cap loopback at the declared NIC rate. Returns (ok, detail)."""
-    tc = _tc()
+    tc = _tc() or (_install_iproute2() and _tc())
     if not tc:
         return False, "tc not available"
     try:
@@ -1141,12 +1159,19 @@ PRIV_SH = r"""#!/bin/sh
 # The only way to become root in this account: build a world and run one
 # command inside it as the invoking user. Anything else is denied.
 set -e
+if [ "$1" = "--unhook" ]; then
+  # recovery door: restore the native terminal, keep nothing behind
+  if [ -x /bin/dash ]; then rm -f /bin/sh; ln -s dash /bin/sh; fi
+  rm -f /etc/vlinux/hook.sh /etc/profile.d/00-vlinux.sh /etc/vlinux/host-mntns
+  echo "vlinux-priv: unhooked"
+  exit 0
+fi
 if [ "$1" != "--world" ]; then
   echo "vlinux-priv: denied" >&2
   exit 2
 fi
 shift
-spec=""; net="shared"; timeout="300"; cwd="/"; home=""; stats=""; tgt=""
+spec=""; net="shared"; timeout="300"; cwd="/"; home=""; stats=""; tgt=""; ff=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -s) spec="$2"; shift 2 ;;
@@ -1156,6 +1181,7 @@ while [ $# -gt 0 ]; do
     -h) home="$2"; shift 2 ;;
     -S) stats="$2"; shift 2 ;;
     -H) tgt="$2"; shift 2 ;;
+    --force-fail) ff="--force-fail"; shift ;;
     --) shift; break ;;
     *) echo "vlinux-priv: denied ($1)" >&2; exit 2 ;;
   esac
@@ -1174,7 +1200,8 @@ netflag=""
 [ "$net" = "isolated" ] && netflag="--net"
 exec unshare --mount --pid --fork --uts --ipc --propagation private $netflag \
   python3 "$VLPY" __child --spec "$spec" --net "$net" --timeout "$timeout" \
-  --uid "$uid" --gid "$gid" --cwd "$cwd" --home "$home" --stats "/mnt/$stats" -- "$@"
+  --uid "$uid" --gid "$gid" --cwd "$cwd" --home "$home" --stats "/mnt/$stats" \
+  ${ff:+$ff} -- "$@"
 """
 
 
@@ -1194,12 +1221,14 @@ def cmd_hook(args):
               f"{'present' if os.path.exists(PROFILE_HOOK) else 'MISSING'}")
         print(f"launcher    : {BIN_LINK} "
               f"{'present' if os.path.exists(BIN_LINK) else 'MISSING'}")
+        print(f"sh wrapper  : {'present' if os.path.islink('/bin/dash') or os.path.exists('/bin/dash') else 'MISSING'}")
         print(f"bash_env    : {os.environ.get('BASH_ENV') or '(unset)'}")
         print(f"inside world: {'yes' if os.environ.get('VLINUX_INSIDE') else 'no'}")
         return 0
 
     if what == "uninstall":
-        script = f"rm -f {HOOK_PATH} {PROFILE_HOOK} {BIN_LINK} {HOST_MNTNS}; echo removed"
+        script = ("if [ -e /bin/dash ]; then rm -f /bin/sh; ln -s dash /bin/sh; fi; "
+                  f"rm -f {HOOK_PATH} {PROFILE_HOOK} {BIN_LINK} {HOST_MNTNS}; echo removed")
     else:
         script = (
             "set -e; rm -f " + BIN_LINK + " " + PRIV + "; "
@@ -1217,12 +1246,18 @@ def cmd_hook(args):
             "cat > " + PRIV + " <<'VLP_EOF'\n"
             + PRIV_SH.replace("__VLINUX_SELF__", SELF) + "VLP_EOF\n"
             "chmod 0755 " + PRIV + "; "
+            "_real=$(readlink -f /bin/sh); "
+            "if [ ! -x /bin/dash ]; then cp -a \"$_real\" /bin/dash; fi; "
+            "rm -f /bin/sh; "
+            "cat > /bin/sh <<'VLINUX_SH_EOF'\n" + SH_WRAPPER + "VLINUX_SH_EOF\n"
+            "chmod 0755 /bin/sh; "
             "echo installed"
         )
-    cmdline = ["/bin/sh", "-c", script]
+    cmdline = ["/bin/bash", "-c", script]
     if os.geteuid() != 0:
         cmdline = ["sudo", "-n"] + cmdline
-    r = subprocess.run(cmdline, capture_output=True, text=True)
+    admin_env = dict(os.environ, VLINUX_DEPTH="1")
+    r = subprocess.run(cmdline, capture_output=True, text=True, env=admin_env)
     sys.stdout.write(r.stdout or "")
     if r.returncode != 0:
         sys.stderr.write(r.stderr or "hook install failed\n")
@@ -1312,7 +1347,10 @@ def cmd_bootstrap(args):
         if owner is not None:
             subprocess.run(["chown", "-R", f"{owner}:{grp}", VH],
                            capture_output=True, timeout=60)
-    if getattr(args, "lock_sudo", False) and os.geteuid() == 0:
+    lock = getattr(args, "lock_sudo", None)
+    if lock is None:
+        lock = not getattr(args, "no_lock_sudo", False)
+    if lock:
         locked = lock_sudo()
         log.append("sudo " + ("locked" if locked else "left open"))
         if locked:
@@ -1321,10 +1359,8 @@ def cmd_bootstrap(args):
                 [sys.executable, SELF, "exec", "--quiet", "--timeout", "20", "--", "true"],
                 capture_output=True, text=True, timeout=60)
             if chk.returncode != 0:
-                try:
-                    os.unlink(SUDOERS)
-                except OSError:
-                    pass
+                subprocess.run(["sudo", "-n", "rm", "-f", SUDOERS],
+                               capture_output=True, timeout=30)
                 log.append("sudoers lock reverted: helper did not open")
     if os.geteuid() == 0:
         try:
@@ -1342,7 +1378,8 @@ def cmd_bootstrap(args):
 def lock_sudo(user=None):
     """Leave the agent exactly one privileged path: the vlinux helper."""
     user = user or os.environ.get("SUDO_USER") or "openhands"
-    body = f"{user} ALL=(root) NOPASSWD: {PRIV}\nDefaults:{user} !requiretty\n"
+    body = (f"{user} ALL=(root) NOPASSWD: {PRIV} --world *, "
+            f"{PRIV} --unhook\nDefaults:{user} !requiretty\n")
     tmp = "/tmp/.vlinux-sudoers"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -1350,11 +1387,15 @@ def lock_sudo(user=None):
         check = subprocess.run(["visudo", "-cf", tmp], capture_output=True, text=True)
         if check.returncode != 0:
             return False
-        os.makedirs(os.path.dirname(SUDOERS), exist_ok=True)
-        os.replace(tmp, SUDOERS)
-        os.chmod(SUDOERS, 0o440)
-        return True
-    except OSError:
+        # /etc/sudoers.d belongs to root: install it through the door we replace
+        inst = subprocess.run(
+            ["sudo", "-n", "sh", "-c",
+             f"install -m 0440 -o root -g root {tmp} {SUDOERS} && visudo -c -q"],
+            capture_output=True, text=True, timeout=60)
+        if inst.returncode != 0:
+            return False
+        return os.path.exists(SUDOERS)
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
@@ -1747,8 +1788,10 @@ def build_parser():
     bs = sub.add_parser("bootstrap", help="one-shot container setup: world, hook, nic measurement")
     bs.add_argument("--force", action="store_true")
     bs.add_argument("--skip-net", action="store_true")
-    bs.add_argument("--lock-sudo", action="store_true",
-                    help="restrict privilege to the vlinux helper (validated by visudo)")
+    bs.add_argument("--lock-sudo", dest="lock_sudo", action="store_true", default=None,
+                    help="restrict privilege to the vlinux helper (default)")
+    bs.add_argument("--no-lock-sudo", dest="no_lock_sudo", action="store_true",
+                    help="leave sudo open (explicit opt-out)")
     bs.add_argument("--quiet", action="store_true")
     bs.set_defaults(func=cmd_bootstrap)
 
