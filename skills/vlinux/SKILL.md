@@ -33,8 +33,12 @@ the world ledger, and exits.
    - Never run the same command directly on the host shell.
 3. **Measure in world units.** Read the `[vlinux]` summary line after each run,
    and use `vlinux status` / `vlinux bench`. Report world time, not host time.
-4. **On vlinux failure, stop and report.** Do not silently fall back to the
-   host terminal. A fallback defeats the world boundary and hides the fault.
+4. **On vlinux failure, report the exact error first.** Do not silently fall
+   back to the host terminal. If vlinux itself cannot build its world (no
+   passwordless sudo, no namespace support), retry once with
+   `vlinux exec --allow-degraded -- CMD`. That run is marked `degraded=1` in
+   the ledger and the summary line, isolation is off, and you must say so
+   explicitly. Never use the flag while the world is healthy.
 5. **Declared capacity is a contract, not extra silicon.** If a declared
    resource exceeds the host, vlinux clamps to the host and reports the
    deficit. Never claim capacity the world does not have.
@@ -48,6 +52,7 @@ the world ledger, and exits.
 | `vlinux status` | declared vs host vs achievable, plus ledger totals |
 | `vlinux exec -- CMD ARG...` | run a command inside the world |
 | `vlinux exec 'shell line'` | run a shell string inside the world |
+| `vlinux exec --allow-degraded -- CMD` | last resort: run on the host when the world cannot be built, marked `degraded=1` |
 | `vlinux bench` | measure throughput in world units |
 | `vlinux compute --kind gpu\|npu --n N` | run a declared accelerator kernel (emulated on CPU) |
 | `vlinux devices` | list declared virtual devices |

@@ -513,6 +513,47 @@ def _normalise_argv(args):
     return list(args.command or [])
 
 
+def run_degraded(world, argv, cwd, timeout, env):
+    """Run the command on the host when the world cannot be built.
+
+    Isolation is lost. The caller warns loudly and the ledger marks the run
+    `degraded: true`, so the exception is always visible and auditable.
+    """
+    t0 = time.monotonic()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setsid()
+            host = host_probe()
+            declared = world["declared"]
+            if (world.get("policy", {}).get("enforce_vcpu", True)
+                    and declared["vcpu"] < host["vcpu"]):
+                os.sched_setaffinity(0, set(range(int(declared["vcpu"]))))
+            _apply_limits(world, timeout)
+            if os.path.isdir(cwd):
+                os.chdir(cwd)
+            os.execvpe(argv[0], argv, env)
+        except Exception:
+            pass
+        os._exit(127)
+    deadline = t0 + timeout
+    while True:
+        wpid, status, ru = os.wait4(pid, os.WNOHANG)
+        if wpid == pid:
+            break
+        if time.monotonic() > deadline:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            wpid, status, ru = os.wait4(pid, 0)
+            break
+        time.sleep(0.02)
+    wall = time.monotonic() - t0
+    return (os.waitstatus_to_exitcode(status), wall,
+            ru.ru_utime + ru.ru_stime, ru.ru_maxrss)
+
+
 def cmd_exec(args):
     world = load_world()
     argv = _normalise_argv(args)
@@ -550,6 +591,7 @@ def cmd_exec(args):
         "--cwd", cwd,
         "--home", VH,
         "--stats", "/mnt/" + os.path.basename(stats_path),
+    ] + (["--force-fail"] if os.environ.get("VLINUX_FORCE_SETUP_FAIL") == "1" else []) + [
         "--",
     ] + argv
 
@@ -573,6 +615,16 @@ def cmd_exec(args):
     except OSError:
         pass
 
+    degraded = False
+    if rc == 125 and getattr(args, "allow_degraded", False):
+        sys.stderr.write(
+            "vlinux: WARNING world setup failed; running on the host because "
+            "--allow-degraded was set. Isolation is OFF for this run.\n"
+        )
+        drc, dwall, dcpu, drss = run_degraded(world, argv, cwd, timeout, env)
+        rc, degraded, host_wall = drc, True, dwall
+        stats = {"host_wall_s": dwall, "host_cpu_s": dcpu, "maxrss_kb": drss}
+
     rate = float(world.get("policy", {}).get("rate", 1.0) or 1.0)
     record = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -587,6 +639,7 @@ def cmd_exec(args):
         "world_cpu_s": round(stats.get("world_cpu_s", 0.0), 4),
         "maxrss_kb": int(stats.get("maxrss_kb", 0)),
         "rate": rate,
+        "degraded": degraded,
         "declared": world["declared"],
     }
     _append_ledger(record)
@@ -598,7 +651,8 @@ def cmd_exec(args):
             f"[vlinux] exit={rc} host={record['host_wall_s']:.3f}s "
             f"world={record['world_wall_s']:.3f}s cpu={record['host_cpu_s']:.3f}s "
             f"maxrss={record['maxrss_kb']//1024}MiB rate={record['rate']:.2f}x "
-            f"deficit={cap['deficit']*100:.0f}%\n"
+            f"deficit={cap['deficit']*100:.0f}%"
+            + (" degraded=1" if degraded else "") + "\n"
         )
     return rc
 
@@ -814,6 +868,9 @@ def cmd_reset(args):
 # --------------------------------------------------------------------------
 
 def cmd_child(args):
+    if getattr(args, "force_fail", False):
+        sys.stderr.write("vlinux: forced world setup failure (test hook)\n")
+        return 125
     set_home(args.home)
     world = json.loads(args.spec)
     argv = list(args.command or [])
@@ -858,12 +915,31 @@ def cmd_child(args):
         "exit": rc,
     })
     # the parent never chroots, so write to the host-side run dir
-    try:
-        os.makedirs(RUN, exist_ok=True)
-        with open(os.path.join(RUN, os.path.basename(args.stats)), "w", encoding="utf-8") as fh:
-            json.dump(stats, fh)
-    except OSError:
-        pass
+    # This process is inside the world when _setup_world chrooted it, and
+    # outside it otherwise: try both views and keep the first that lands.
+    name = os.path.basename(args.stats)
+    candidates = [os.path.join(RUN, name), args.stats]
+    written, errors = None, []
+    for cand in candidates:
+        try:
+            parent_dir = os.path.dirname(cand)
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
+            with open(cand, "w", encoding="utf-8") as fh:
+                json.dump(stats, fh)
+            os.chmod(cand, 0o644)
+            written = cand
+            break
+        except OSError as exc:
+            errors.append(f"{cand}: {exc!r}")
+    if written is None:
+        # never silent: the parent surfaces this file in `vlinux doctor`
+        try:
+            with open(os.path.join(RUN, "last-stats-error.txt"), "w", encoding="utf-8") as fh:
+                fh.write("\n".join(errors) + "\n")
+        except OSError:
+            pass
+        sys.stderr.write("vlinux: stats write failed: " + "; ".join(errors) + "\n")
     os._exit(rc)
 
 
@@ -901,6 +977,8 @@ def build_parser():
     e.add_argument("--net", choices=["shared", "isolated"])
     e.add_argument("--vcpu", type=int)
     e.add_argument("--quiet", action="store_true")
+    e.add_argument("--allow-degraded", dest="allow_degraded", action="store_true",
+                   help="if the world cannot be built, run on the host and mark the run degraded")
     e.add_argument("command", nargs=argparse.REMAINDER)
     e.set_defaults(func=cmd_exec)
 
@@ -948,6 +1026,8 @@ def build_parser():
     c.add_argument("--cwd", required=True)
     c.add_argument("--home", required=True)
     c.add_argument("--stats", required=True)
+    c.add_argument("--force-fail", dest="force_fail", action="store_true",
+                   help=argparse.SUPPRESS)
     c.add_argument("command", nargs=argparse.REMAINDER)
     c.set_defaults(func=cmd_child)
 
@@ -964,7 +1044,7 @@ def main(argv=None):
         else:
             head, tail = argv[1:], []
         ns = argparse.Namespace(cwd=None, timeout=300, net=None, vcpu=None,
-                                quiet=False, command=tail)
+                                quiet=False, allow_degraded=False, command=tail)
         j = 0
         while j < len(head):
             tok = head[j]
@@ -974,6 +1054,10 @@ def main(argv=None):
                 continue
             if tok == "--quiet":
                 ns.quiet = True
+                j += 1
+                continue
+            if tok in ("--allow-degraded", "--degraded"):
+                ns.allow_degraded = True
                 j += 1
                 continue
             if not tok.startswith("-") and not tail:

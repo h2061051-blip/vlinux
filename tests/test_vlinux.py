@@ -152,6 +152,37 @@ class TestIntegration(unittest.TestCase):
         r = self._run("exec", "--quiet", "--", "sh", "-c", "exit 42")
         self.assertEqual(r.returncode, 42)
 
+    def _last_ledger(self):
+        with open(vlinux.LEDGER, encoding="utf-8") as fh:
+            lines = [ln for ln in fh if ln.strip()]
+        return json.loads(lines[-1])
+
+    def test_stats_are_recorded(self):
+        r = self._run("exec", "--quiet", "--", "sh", "-c", "true")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = self._last_ledger()
+        self.assertEqual(rec["exit"], 0)
+        self.assertGreater(rec["maxrss_kb"], 0)
+        self.assertFalse(rec["degraded"])
+
+    def test_setup_failure_refuses_without_flag(self):
+        env = dict(os.environ, VLINUX_FORCE_SETUP_FAIL="1")
+        r = subprocess.run([sys.executable, MODULE, "exec", "--quiet", "--",
+                            "sh", "-c", "echo SHOULD-NOT-RUN"],
+                           capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(r.returncode, 125)
+        self.assertNotIn("SHOULD-NOT-RUN", r.stdout)
+
+    def test_setup_failure_runs_degraded_with_flag(self):
+        env = dict(os.environ, VLINUX_FORCE_SETUP_FAIL="1")
+        r = subprocess.run([sys.executable, MODULE, "exec", "--quiet",
+                            "--allow-degraded", "--", "sh", "-c", "echo RAN"],
+                           capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("RAN", r.stdout)
+        self.assertIn("Isolation is OFF", r.stderr)
+        self.assertTrue(self._last_ledger()["degraded"])
+
     def test_workspace_shared(self):
         r = self._run("exec", "--quiet", "--", "sh", "-c",
                       "test -d /workspace && echo yes")

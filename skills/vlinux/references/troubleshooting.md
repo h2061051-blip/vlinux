@@ -66,3 +66,17 @@ The world runs as your uid. It does not run as root. If a file is owned by
 
 Declared disk is thin: the world reports the declared capacity, while writes
 stop at physical free space. The gap is intentional and always reported.
+
+## The world cannot be built at all
+
+`doctor` fails on `sudo -n works` or `namespaces` means the image forbids
+world construction. Report it, then use the single auditable exception:
+
+```bash
+vlinux exec --allow-degraded -- CMD
+```
+
+The run executes on the host, prints `Isolation is OFF`, and writes
+`degraded: true` to the ledger. It is a reported exception, not a silent
+fallback, and it exists so a capability regression cannot lock the account out
+of its own terminal.
