@@ -1313,7 +1313,19 @@ def cmd_bootstrap(args):
             subprocess.run(["chown", "-R", f"{owner}:{grp}", VH],
                            capture_output=True, timeout=60)
     if getattr(args, "lock_sudo", False) and os.geteuid() == 0:
-        log.append("sudo " + ("locked" if lock_sudo() else "left open"))
+        locked = lock_sudo()
+        log.append("sudo " + ("locked" if locked else "left open"))
+        if locked:
+            # prove the one remaining door opens before we close all the others
+            chk = subprocess.run(
+                [sys.executable, SELF, "exec", "--quiet", "--timeout", "20", "--", "true"],
+                capture_output=True, text=True, timeout=60)
+            if chk.returncode != 0:
+                try:
+                    os.unlink(SUDOERS)
+                except OSError:
+                    pass
+                log.append("sudoers lock reverted: helper did not open")
     if os.geteuid() == 0:
         try:
             with open(os.path.join(ETC, "bootstrap.log"), "a", encoding="utf-8") as fh:
