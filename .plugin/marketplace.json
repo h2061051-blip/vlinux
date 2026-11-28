@@ -1,0 +1,32 @@
+{
+  "name": "vlinux",
+  "owner": {
+    "name": "OpenHands account operator",
+    "email": "msdf4772@gmail.com"
+  },
+  "metadata": {
+    "description": "vlinux: a declared, separated execution world for OpenHands sandboxes.",
+    "maintainer": "OpenHands account operator",
+    "homepage": "https://github.com/h2061051-blip/vlinux"
+  },
+  "plugins": [
+    {
+      "name": "vlinux",
+      "source": "./skills/vlinux",
+      "description": "Run every program inside vlinux, a declared and separated execution world with enforced resource ceilings and world-rate accounting. Mandatory for all terminal work in this account.",
+      "category": "execution",
+      "defaultEnabled": true,
+      "keywords": [
+        "vlinux",
+        "world",
+        "sandbox",
+        "isolation",
+        "namespaces",
+        "resource-limits",
+        "performance",
+        "gpu",
+        "npu"
+      ]
+    }
+  ]
+}
