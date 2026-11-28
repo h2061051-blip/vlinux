@@ -77,7 +77,7 @@ DEFAULT_DECLARED = {
     "npu": 0,
     "disk_gb": None,
     "clock_ghz": None,
-    "net_gbps": 20.0,    # declared NIC line rate
+    "net_gbps": None,    # None -> measured fabric line rate at init time
 }
 
 DEFAULT_POLICY = {
@@ -248,6 +248,30 @@ def host_clock_ghz():
     return best / 1000.0
 
 
+def measured_line_rate(streams=3, seconds=0.5):
+    """The NIC line rate this machine actually delivers, in GB/s.
+
+    Measured on the host, unshaped, before any policy exists: a world declares
+    the fabric it is standing on, not the one it wishes for.
+    """
+    ensure_layout()
+    script = os.path.join(RUN, "netbench.py")
+    try:
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(NETBENCH_SRC)
+        os.chmod(script, 0o755)
+        r = subprocess.run([sys.executable, script, str(streams), str(seconds)],
+                           capture_output=True, text=True,
+                           timeout=max(20, int(seconds * 10) + 15))
+        for line in reversed((r.stdout or "").strip().splitlines()):
+            line = line.strip()
+            if line.startswith("{"):
+                return round(float(json.loads(line)["gbps"]), 1)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        pass
+    return 0.0
+
+
 def declared_for_host(host, asked=None):
     """A world should declare what the machine can actually deliver."""
     asked = dict(asked or {})
@@ -256,6 +280,9 @@ def declared_for_host(host, asked=None):
     d["ram_gb"] = max(1, int(host["ram_bytes"] * 0.85 / GIB))
     d["disk_gb"] = max(1, int(host["disk_free_bytes"] * 0.85 / GIB))
     d["clock_ghz"] = round(host_clock_ghz(), 2)
+    if "net_gbps" not in asked or asked.get("net_gbps") is None:
+        rate = measured_line_rate()
+        d["net_gbps"] = rate if rate > 0 else 20.0
     for k, v in asked.items():
         if v is not None:
             d[k] = v
@@ -1159,6 +1186,8 @@ HOOK_SH = r"""# vlinux world terminal: a host shell re-executes inside the world
 # Sourced by bash (BASH_ENV) and by login shells (/etc/profile.d).
 if [ -e /etc/vlinux/disabled ]; then return 0 2>/dev/null; fi
 if [ -z "${BASH_VERSION-}" ]; then return 0 2>/dev/null; fi
+# root keeps a native shell: the platform's own setup must not be wrapped
+[ "$(id -u 2>/dev/null)" = 0 ] && return 0 2>/dev/null
 # the mount namespace is the authority: an env var can be faked, an inode cannot
 if [ -r /etc/vlinux/host-mntns ]; then
   _vl_mnt=$(readlink /proc/self/ns/mnt 2>/dev/null)
@@ -1306,6 +1335,35 @@ def cmd_hook(args):
     sys.stdout.write(r.stdout or "")
     if r.returncode != 0:
         sys.stderr.write(r.stderr or "hook install failed\n")
+    return r.returncode
+
+
+def cmd_attach(args):
+    """Turn the live session itself into a world shell.
+
+    A new `bash -c` is already gated by the wrappers; this also covers a bare
+    command typed into an interactive session that was started before install.
+    """
+    dry = getattr(args, "dry_run", False)
+    pane = os.environ.get("TMUX_PANE")
+    if not pane:
+        try:
+            r = subprocess.run(["tmux", "display-message", "-p", "#{pane_id}"],
+                               capture_output=True, text=True, timeout=10)
+            pane = (r.stdout or "").strip() if r.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            pane = ""
+    if not pane:
+        print("vlinux: no live tmux session to attach (each new shell is already wrapped)")
+        return 0
+    line = "exec /usr/local/bin/vlinux shell"
+    if dry:
+        print(f"vlinux: would send {line!r} to {pane}")
+        return 0
+    r = subprocess.run(["tmux", "send-keys", "-t", pane, line, "Enter"],
+                       capture_output=True, text=True, timeout=10)
+    print("vlinux: attached " + pane if r.returncode == 0
+          else "vlinux: attach failed: " + (r.stderr or "").strip()[:200])
     return r.returncode
 
 
@@ -1847,6 +1905,10 @@ def build_parser():
                     help="leave sudo open (explicit opt-out)")
     bs.add_argument("--quiet", action="store_true")
     bs.set_defaults(func=cmd_bootstrap)
+
+    at = sub.add_parser("attach", help="make the live session shell a world shell")
+    at.add_argument("--dry-run", dest="dry_run", action="store_true")
+    at.set_defaults(func=cmd_attach)
 
     ms = sub.add_parser("measure", help="declared versus delivered for every resource")
     ms.add_argument("--json", action="store_true")
