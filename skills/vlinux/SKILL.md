@@ -78,6 +78,42 @@ Useful flags for `exec`: `--cwd DIR`, `--timeout SECONDS`, `--net shared|isolate
 - `--net isolated` gives loopback-only, no egress; `--net shared` keeps the
   host's egress for package and git access
 
+## The terminal is the world
+
+A host shell is only a launcher. `vlinux bootstrap` installs a shell hook, a
+privileged helper, and a sudoers entry so that:
+
+- every `bash -c`, `bash -lc`, or interactive shell re-executes inside the world
+- the mount namespace is the authority: faking `VLINUX_INSIDE` does not get you
+  back to the host, because a namespace inode cannot be forged
+- `sudo` opens exactly one door: the helper that builds a world and runs one
+  command inside it as you; anything else is denied
+- a wrapped command carries its measurement on stderr:
+  `[vlinux] exit=0 host=0.02s world=0.02s cpu=0.02s maxrss=15MiB rate=1.00x deficit=0% nic=20.0/20GB/s`
+
+Run `vlinux bootstrap` once per sandbox (the world image runs it for you at
+container start, before the first command). If a host cannot build a world the
+bootstrap writes `/etc/vlinux/disabled` and says so in the log: the terminal
+never bricks.
+
+| Command | What it does |
+|---|---|
+| `vlinux shell [-- cmd]` | the terminal: interactive or one-shot, inside the world |
+| `vlinux bootstrap [--lock-sudo]` | world + hook + NIC measurement, idempotent |
+| `vlinux hook status\|install\|uninstall\|print` | inspect or install the wrapper |
+| `vlinux measure [--json]` | declared versus delivered for every resource |
+| `vlinux netbench [--streams N] [--json]` | measure the NIC against its line rate |
+| `vlinux net status\|shape [--gbps G]\|unshape` | declared NIC rate and shaper state |
+
+## Declared hardware is clamped to what the host delivers
+
+`vlinux init` declares the machine the host can actually give you: `vcpu` is the
+host core count, `ram_gb` 85% of host memory, `disk_gb` 85% of free disk,
+`clock_ghz` the measured host clock, `net_gbps` 20 GB/s. Declaring more is
+possible with `--overdeclare` and the shortfall is reported as a deficit on every
+run and by `vlinux measure`. A world that cannot deliver its own declaration
+must say so, not hide it.
+
 ## Enforcement model
 
 | Declared | Enforcement | Honest limit |
@@ -86,7 +122,8 @@ Useful flags for `exec`: `--cwd DIR`, `--timeout SECONDS`, `--net shared|isolate
 | RAM | `RLIMIT_AS` clamped to 85% of host available | cannot exceed host memory; deficit reported |
 | Disk | `RLIMIT_FSIZE` + thin world disk + `vlinux df` | capacity is thin: writes stop at physical free space |
 | GPU / NPU | virtual devices + `vlinux compute` on host CPU | emulated, never reported as real silicon |
-| World rate | wall-time throttle so world time equals declared rate | only throttles downward |
+| World rate | wall-time throttle from declared clock / host clock | only throttles downward |
+| NIC | TBF shaper on loopback at the declared GB/s, measured by `vlinux netbench` | cannot exceed the host fabric; deficit reported |
 
 Read `references/architecture.md` for the full model and
 `references/troubleshooting.md` when a run fails.

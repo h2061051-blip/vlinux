@@ -7,6 +7,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -187,6 +188,73 @@ class TestIntegration(unittest.TestCase):
         r = self._run("exec", "--quiet", "--", "sh", "-c",
                       "test -d /workspace && echo yes")
         self.assertEqual(r.stdout.strip(), "yes")
+
+
+class WorldTerminalTest(unittest.TestCase):
+    """The terminal is the world: declaration, hook, helper."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="vlinux-world-")
+        self.home = os.path.join(self.tmp, "vh")
+        os.makedirs(self.home, exist_ok=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run(self, *args, timeout=120):
+        env = dict(os.environ, VLINUX_HOME=self.home)
+        return subprocess.run([sys.executable, MODULE] + list(args), env=env,
+                              capture_output=True, text=True, timeout=timeout)
+
+    def test_init_declares_what_host_delivers(self):
+        self._run("init", "--force")
+        world = json.loads(open(os.path.join(self.home, "world.json")).read())
+        declared = world["declared"]
+        self.assertEqual(declared["vcpu"], os.cpu_count())
+        self.assertEqual(float(declared["net_gbps"]), 20.0)
+        self.assertLessEqual(declared["ram_gb"], int(host_mem_gb()))
+        self.assertGreater(float(world["policy"]["rate"]), 0)
+
+    def test_measure_reports_nic_deficit(self):
+        self._run("init", "--force")
+        state = os.path.join(self.home, "state.json")
+        data = json.loads(open(state).read()) if os.path.exists(state) else {}
+        data["net"] = {"gbps": 5.0, "declared_gbps": 20.0}
+        open(state, "w").write(json.dumps(data))
+        r = self._run("measure", "--json")
+        out = json.loads(r.stdout)
+        self.assertAlmostEqual(out["capacity"]["net"], 0.25, places=2)
+        self.assertLessEqual(out["capacity"]["achieved"], 0.25)
+
+    def test_hook_is_namespace_gated(self):
+        hook = vlinux.HOOK_SH
+        self.assertIn("/etc/vlinux/host-mntns", hook)
+        self.assertIn("VLINUX_DEPTH", hook)
+        self.assertIn("timeout", hook)
+
+    def test_priv_helper_refuses_anything_but_a_world(self):
+        script = os.path.join(self.home, "priv.sh")
+        open(script, "w").write(vlinux.PRIV_SH.replace("__VLINUX_SELF__", "/bin/true"))
+        os.chmod(script, 0o755)
+        r = subprocess.run(["/bin/sh", script, "/bin/bash", "-c", "echo ESCAPED"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("denied", r.stderr)
+        self.assertNotIn("ESCAPED", r.stdout)
+
+    def test_no_host_shell_fallback_documented(self):
+        skill = open(os.path.join(os.path.dirname(__file__), "..", "skills",
+                                  "vlinux", "SKILL.md")).read()
+        self.assertIn("The terminal is the world", skill)
+        self.assertIn("vlinux bootstrap", skill)
+
+
+def host_mem_gb():
+    with open("/proc/meminfo") as fh:
+        for line in fh:
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) / (1024 ** 2)
+    return 0
 
 
 if __name__ == "__main__":

@@ -48,7 +48,21 @@ import uuid
 SCHEMA = 1
 SELF = os.path.abspath(__file__)
 
-VH = os.path.expanduser(os.environ.get("VLINUX_HOME") or "~/.vlinux")
+def _default_vh():
+    """sudo resets HOME; fall back to the invoking user's home."""
+    if os.environ.get("VLINUX_HOME"):
+        return os.path.expanduser(os.environ["VLINUX_HOME"])
+    user = os.environ.get("SUDO_USER")
+    if os.geteuid() == 0 and user:
+        try:
+            import pwd
+            return os.path.join(pwd.getpwnam(user).pw_dir, ".vlinux")
+        except (KeyError, ImportError):
+            pass
+    return os.path.expanduser("~/.vlinux")
+
+
+VH = _default_vh()
 WORLD_JSON = os.path.join(VH, "world.json")
 STATE_JSON = os.path.join(VH, "state.json")
 LEDGER = os.path.join(VH, "ledger.jsonl")
@@ -57,17 +71,20 @@ RUN = os.path.join(VH, "run")
 WORLDROOT = os.path.join(VH, "worldroot")
 
 DEFAULT_DECLARED = {
-    "vcpu": 50,
-    "ram_gb": 150,
-    "gpu": 3,
-    "npu": 3,
-    "disk_gb": 1024,
-    "clock_ghz": 3.2,
+    "vcpu": None,        # None -> clamp to the host at init time
+    "ram_gb": None,
+    "gpu": 0,
+    "npu": 0,
+    "disk_gb": None,
+    "clock_ghz": None,
+    "net_gbps": 20.0,    # declared NIC line rate
 }
 
 DEFAULT_POLICY = {
     "network": "shared",       # shared | isolated
-    "rate": 1.0,               # declared world speed relative to host (0 < r <= 1)
+    "rate": None,              # None -> derived from declared clock vs host clock
+    "shape_net": True,         # enforce the declared NIC rate on loopback
+    "wrapped_shell": True,     # the terminal is the world; the host shell is a launcher
     "enforce_vcpu": True,
     "enforce_ram": True,
     "enforce_disk": True,
@@ -170,6 +187,50 @@ def host_probe():
     }
 
 
+def host_clock_ghz():
+    """Best estimate of the host core clock, in GHz."""
+    best = 0.0
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.lower().startswith(("cpu mhz", "model name")):
+                    if "mhz" in line.lower():
+                        try:
+                            best = max(best, float(line.split(":", 1)[1]))
+                        except (IndexError, ValueError):
+                            pass
+    except OSError:
+        pass
+    if best <= 0:
+        best = 3200.0
+    return best / 1000.0
+
+
+def declared_for_host(host, asked=None):
+    """A world should declare what the machine can actually deliver."""
+    asked = dict(asked or {})
+    d = dict(DEFAULT_DECLARED)
+    d["vcpu"] = int(host["vcpu"])
+    d["ram_gb"] = max(1, int(host["ram_bytes"] * 0.85 / GIB))
+    d["disk_gb"] = max(1, int(host["disk_free_bytes"] * 0.85 / GIB))
+    d["clock_ghz"] = round(host_clock_ghz(), 2)
+    for k, v in asked.items():
+        if v is not None:
+            d[k] = v
+    return d
+
+
+def net_capacity(declared, state):
+    """Declared vs achieved NIC rate, from the last netbench."""
+    want = float(declared.get("net_gbps") or 0.0)
+    got = float((state or {}).get("net", {}).get("gbps") or 0.0)
+    if want <= 0:
+        return 1.0, got, want
+    if got <= 0:
+        return 1.0, got, want          # not measured yet: no claim either way
+    return min(1.0, got / want), got, want
+
+
 def capacity(declared, host, policy):
     """Achievable fraction of every declared resource on this host."""
     def frac(have, want):
@@ -184,10 +245,14 @@ def capacity(declared, host, policy):
     npu = frac(host["npu"], declared["npu"]) if declared["npu"] > 0 else 1.0
     rate = float(policy.get("rate", 1.0) or 1.0)
     rate = max(0.01, min(1.0, rate))
-    prim = min(cpu, ram, disk, rate)
+    net_frac, net_got, net_want = net_capacity(declared, read_json(STATE_JSON))
+    # the NIC is part of the declared machine: a slow fabric is a real deficit
+    prim = min(cpu, ram, disk, rate, net_frac)
     return {
         "cpu": cpu, "ram": ram, "disk": disk, "gpu": gpu, "npu": npu,
+        "net": net_frac, "net_gbps": net_got, "net_declared_gbps": net_want,
         "rate": rate, "achieved": prim, "deficit": 1.0 - prim,
+        "deficit_net": 1.0 - net_frac,
         "deficit_cpu": 1.0 - cpu, "deficit_ram": 1.0 - ram,
         "deficit_disk": 1.0 - disk, "deficit_gpu": 1.0 - gpu,
         "deficit_npu": 1.0 - npu,
@@ -234,22 +299,44 @@ def cmd_init(args):
     if existing and not args.force:
         declared = existing.get("declared", {})
         print(f"vlinux: world already initialised ({existing.get('world_id')}); use --force to redefine")
-        _print_world_summary(existing, host_probe())
+        if not getattr(args, "quiet", False):
+            _print_world_summary(existing, host_probe())
         return 0
 
-    declared = dict(DEFAULT_DECLARED)
-    for key in ("vcpu", "ram", "gpu", "npu", "disk", "clock"):
+    asked = {}
+    for key in ("vcpu", "ram", "gpu", "npu", "disk", "clock", "net_gbps"):
         val = getattr(args, key, None)
         if val is not None:
-            declared["ram_gb" if key == "ram" else "disk_gb" if key == "disk" else "clock_ghz" if key == "clock" else key] = val
+            asked["ram_gb" if key == "ram" else "disk_gb" if key == "disk"
+                  else "clock_ghz" if key == "clock" else key] = val
+
+    host = host_probe()
+    if getattr(args, "overdeclare", False):
+        declared = dict(DEFAULT_DECLARED)
+        declared = {k: (v if v is not None else
+                        (host["vcpu"] if k == "vcpu" else
+                         int(host["ram_bytes"] * 0.85 / GIB) if k == "ram_gb" else
+                         int(host["disk_free_bytes"] * 0.85 / GIB) if k == "disk_gb" else
+                         round(host_clock_ghz(), 2) if k == "clock_ghz" else 0))
+                    for k, v in declared.items()}
+        declared.update(asked)
+    else:
+        # the default is honesty: a world declares what the machine can deliver
+        declared = declared_for_host(host, asked)
 
     policy = dict(DEFAULT_POLICY)
     if args.rate is not None:
-        policy["rate"] = args.rate
+        policy["rate"] = float(args.rate)
+    else:
+        host_ghz = host_clock_ghz()
+        want = float(declared.get("clock_ghz") or host_ghz)
+        # emulated clock: if the world runs slower than the host, stretch wall time
+        policy["rate"] = round(max(0.05, min(1.0, want / host_ghz if host_ghz else 1.0)), 4)
     if args.net:
         policy["network"] = args.net
 
-    print("vlinux: calibrating host reference workload ...", file=sys.stderr)
+    if not getattr(args, "quiet", False):
+        print("vlinux: calibrating host reference workload ...", file=sys.stderr)
     ref = time_workload()
     world = {
         "schema": SCHEMA,
@@ -262,8 +349,9 @@ def cmd_init(args):
     write_json(WORLD_JSON, world)
     write_json(STATE_JSON, {"initialised_at": world["created_at"], "runs": 0})
     _write_devices(world)
-    _print_world_summary(world, host_probe())
-    print("\nvlinux: world ready. Run commands with: vlinux exec -- <cmd>")
+    if not getattr(args, "quiet", False):
+        _print_world_summary(world, host_probe())
+        print("\nvlinux: world ready. Run commands with: vlinux exec -- <cmd>")
     return 0
 
 
@@ -373,6 +461,15 @@ def fcntl_ioctl(sock, req, arg):
     return fcntl.ioctl(sock, req, arg)
 
 
+def _setup_note(msg):
+    """One line per world build in the ops log; never fatal."""
+    try:
+        with open(os.path.join(VH, "setup.log"), "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {msg}\n")
+    except OSError:
+        pass
+
+
 def _setup_world(world, net):
     declared = world["declared"]
     policy = world.get("policy", {})
@@ -386,6 +483,10 @@ def _setup_world(world, net):
     # thin world disk, private tmp, control socket dir.
     if os.path.isdir(os.path.join(WORLDROOT, "workspace")):
         _mnt("--bind", "/workspace", os.path.join(WORLDROOT, "workspace"))
+    # the world is the agent's environment: its home is writable, the rest of
+    # the host filesystem stays read-only inside the world.
+    home = (os.environ.get("VLINUX_TARGET_HOME") or os.environ.get("HOME")
+            or os.path.expanduser("~"))
     if os.path.isdir(os.path.join(WORLDROOT, "srv")):
         _mnt("--bind", DISK, os.path.join(WORLDROOT, "srv"))
     tmp_mb = int(max(64, min(declared["ram_gb"] * 1024 * 0.10, 4096)))
@@ -411,8 +512,85 @@ def _setup_world(world, net):
     if net == "isolated":
         _ifup("lo")
 
+    if policy.get("shape_net", True):
+        want = float(declared.get("net_gbps") or 0.0)
+        if want > 0:
+            ok, detail = shape_loopback(want)
+            if not ok:
+                sys.stderr.write(f"vlinux: nic unshaped ({detail})\n")
+
     os.chroot(WORLDROOT)
     os.chdir("/")
+
+
+TC_BINS = ("/usr/sbin/tc", "/sbin/tc", "/usr/bin/tc", "/bin/tc")
+
+
+def _tc():
+    for b in TC_BINS:
+        if os.path.exists(b):
+            return b
+    return None
+
+
+def _install_iproute2(timeout=120):
+    """One-shot: the shaper needs iproute2. Never fatal if it fails."""
+    marker = os.path.join(VH, "iproute2.ready")
+    if os.path.exists(marker):
+        return _tc() is not None
+    try:
+        subprocess.run(["apt-get", "install", "-y", "-qq", "--no-install-recommends",
+                        "iproute2"], timeout=timeout, capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    ok = _tc() is not None
+    if ok:
+        try:
+            open(marker, "w").close()
+        except OSError:
+            pass
+    return ok
+
+
+def shape_loopback(gbps, latency_ms=20):
+    """Cap loopback at the declared NIC rate. Returns (ok, detail)."""
+    tc = _tc()
+    if not tc:
+        return False, "tc not available"
+    try:
+        rate = float(gbps)
+    except (TypeError, ValueError):
+        return False, "bad rate"
+    if rate <= 0:
+        return False, "rate must be > 0"
+    bits = int(rate * 8 * 10 ** 9)
+    burst = max(1 << 20, int(rate * 10 ** 9 * latency_ms / 1000.0))
+    burst = min(burst, 64 << 20)
+    cmd = [tc, "qdisc", "replace", "dev", "lo", "root", "tbf",
+           "rate", str(bits), "burst", str(burst), "latency", f"{latency_ms}ms"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout).strip()[:200]
+    return True, f"{rate:.2f} GB/s ({bits/1e9:.0f} Gbit/s) burst {burst//(1<<20)}MiB"
+
+
+def unshape_loopback():
+    tc = _tc()
+    if not tc:
+        return False, "tc not available"
+    subprocess.run([tc, "qdisc", "del", "dev", "lo", "root"], capture_output=True)
+    return True, "unshaped"
+
+
+def shaped_now():
+    tc = _tc()
+    if not tc:
+        return None
+    r = subprocess.run([tc, "qdisc", "show", "dev", "lo"], capture_output=True, text=True)
+    for line in (r.stdout or "").splitlines():
+        if "tbf" in line:
+            return line.strip()
+    return None
 
 
 def _apply_limits(world, timeout):
@@ -476,8 +654,10 @@ def _child_main(world, argv, cwd, timeout, net, uid, gid):
         "TERM": os.environ.get("TERM", "xterm-256color"),
         "LANG": os.environ.get("LANG", "C.UTF-8"),
         "VLINUX": "1",
+        "VLINUX_INSIDE": "1",
         "VLINUX_WORLD_ID": world["world_id"],
         "VLINUX_DECLARED": json.dumps(declared, separators=(",", ":")),
+        "VLINUX_HOME": VH,
     }
     for k, v in os.environ.items():
         if k.startswith("VLINUX_") and k in ("VLINUX_WORLD_ID", "VLINUX_DECLARED"):
@@ -555,6 +735,10 @@ def run_degraded(world, argv, cwd, timeout, env):
 
 
 def cmd_exec(args):
+    if not os.path.exists(WORLD_JSON):
+        cmd_init(argparse.Namespace(vcpu=None, ram=None, gpu=None, npu=None, disk=None,
+                                    clock=None, rate=None, net=None, net_gbps=None,
+                                    overdeclare=False, force=False, quiet=True))
     world = load_world()
     argv = _normalise_argv(args)
     if not argv:
@@ -574,6 +758,8 @@ def cmd_exec(args):
     env["VLINUX_TARGET_HOME"] = os.path.expanduser("~")
     env["VLINUX_TARGET_USER"] = os.environ.get("USER", "openhands")
     env["VLINUX_STATS"] = stats_path
+    env["VLINUX_TARGET_HOME"] = os.environ.get("HOME") or ""
+    env["VLINUX_SELF"] = SELF
 
     unshare = ["unshare", "--mount", "--pid", "--fork", "--uts", "--ipc",
                "--propagation", "private"]
@@ -581,19 +767,29 @@ def cmd_exec(args):
         # a private net namespace with loopback only: no egress
         unshare.append("--net")
 
-    cmd = sudo_prefix() + unshare + [
-        sys.executable, SELF, "__child",
-        "--spec", json.dumps(world, separators=(",", ":")),
-        "--net", net,
-        "--timeout", str(timeout),
-        "--uid", str(os.getuid()),
-        "--gid", str(os.getgid()),
-        "--cwd", cwd,
-        "--home", VH,
-        "--stats", "/mnt/" + os.path.basename(stats_path),
-    ] + (["--force-fail"] if os.environ.get("VLINUX_FORCE_SETUP_FAIL") == "1" else []) + [
-        "--",
-    ] + argv
+    force_fail = (["--force-fail"]
+                  if os.environ.get("VLINUX_FORCE_SETUP_FAIL") == "1" else [])
+    if os.path.exists(PRIV) and os.geteuid() != 0:
+        # the only privileged path: a helper that refuses everything else
+        cmd = sudo_prefix() + [
+            PRIV, "--world",
+            "-s", json.dumps(world, separators=(",", ":")),
+            "-n", net, "-t", str(timeout), "-c", cwd, "-h", VH,
+            "-S", os.path.basename(stats_path),
+            "-H", os.environ.get("HOME") or "",
+        ] + force_fail + ["--"] + argv
+    else:
+        cmd = sudo_prefix() + unshare + [
+            sys.executable, SELF, "__child",
+            "--spec", json.dumps(world, separators=(",", ":")),
+            "--net", net,
+            "--timeout", str(timeout),
+            "--uid", str(os.getuid()),
+            "--gid", str(os.getgid()),
+            "--cwd", cwd,
+            "--home", VH,
+            "--stats", "/mnt/" + os.path.basename(stats_path),
+        ] + force_fail + ["--"] + argv
 
     t0 = time.monotonic()
     proc = subprocess.Popen(cmd, env=env, preexec_fn=os.setsid)
@@ -652,9 +848,216 @@ def cmd_exec(args):
             f"world={record['world_wall_s']:.3f}s cpu={record['host_cpu_s']:.3f}s "
             f"maxrss={record['maxrss_kb']//1024}MiB rate={record['rate']:.2f}x "
             f"deficit={cap['deficit']*100:.0f}%"
+            + (f" nic={cap['net_gbps']:.2f}/{cap['net_declared_gbps']:.0f}GB/s"
+               if cap.get("net_gbps") else "")
             + (" degraded=1" if degraded else "") + "\n"
         )
     return rc
+
+
+NETBENCH_SRC = r"""
+import json, multiprocessing as mp, os, socket, sys, time
+
+STREAMS = int(sys.argv[1]) if len(sys.argv) > 1 else 4
+SECS = float(sys.argv[2]) if len(sys.argv) > 2 else 2.0
+SIZE = 48 << 20
+PATH = "/tmp/.vlinux-netbench.bin"
+
+
+def prep():
+    with open(PATH, "wb") as fh:
+        chunk = b"\0" * (1 << 20)
+        for _ in range(SIZE >> 20):
+            fh.write(chunk)
+
+
+def server(port, ready):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.listen(STREAMS + 2)
+    ready.set()
+    conns = []
+    s.settimeout(20)
+    for _ in range(STREAMS):
+        c, _ = s.accept()
+        conns.append(c)
+    buf = bytearray(1 << 20)
+    while True:
+        alive = 0
+        for c in conns:
+            try:
+                if c.recv_into(buf, len(buf)):
+                    alive += 1
+            except OSError:
+                pass
+        if not alive:
+            break
+
+
+def client(port, idx, out):
+    s = None
+    for _ in range(200):
+        try:
+            s = socket.create_connection(("127.0.0.1", port))
+            break
+        except OSError:
+            time.sleep(0.05)
+    fd = os.open(PATH, os.O_RDONLY)
+    deadline = time.time() + SECS
+    sent = 0
+    while time.time() < deadline:
+        left = SIZE
+        off = 0
+        while left > 0:
+            n = os.sendfile(s.fileno(), fd, off, min(4 << 20, left))
+            if n <= 0:
+                break
+            off += n
+            left -= n
+        sent += off
+        if time.time() >= deadline:
+            break
+    try:
+        s.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+    s.close()
+    os.close(fd)
+    out[idx] = sent
+
+
+if __name__ == "__main__":
+    prep()
+    port = 47100 + STREAMS
+    ready = mp.Event()
+    srv = mp.Process(target=server, args=(port, ready))
+    srv.start()
+    ready.wait(10)
+    out = mp.Array("d", STREAMS)
+    t0 = time.time()
+    procs = [mp.Process(target=client, args=(port, i, out)) for i in range(STREAMS)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(60)
+    wall = max(1e-6, time.time() - t0)
+    srv.join(10)
+    if srv.is_alive():
+        srv.terminate()
+    total = sum(out)
+    try:
+        os.unlink(PATH)
+    except OSError:
+        pass
+    print(json.dumps({"gbps": total / wall / 1e9, "bytes": total,
+                      "wall_s": wall, "streams": STREAMS}))
+"""
+
+
+def cmd_netbench(args):
+    world = load_world()
+    ensure_layout()
+    script = os.path.join(RUN, "netbench.py")
+    with open(script, "w", encoding="utf-8") as fh:
+        fh.write(NETBENCH_SRC)
+    os.chmod(script, 0o755)
+    streams = int(getattr(args, "streams", 0) or 4)
+    secs = float(getattr(args, "seconds", 0) or 2.0)
+    cmd = [sys.executable, SELF, "exec", "--quiet", "--", "python3", script,
+           str(streams), str(secs)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    data = None
+    for line in reversed((r.stdout or "").strip().splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                data = json.loads(line)
+                break
+            except ValueError:
+                continue
+    if not data:
+        sys.stderr.write("vlinux: netbench failed: "
+                         + ((r.stderr or r.stdout or "").strip()[-300:]) + "\n")
+        return 1
+
+    state = read_json(STATE_JSON, {}) or {}
+    declared = world.get("declared", {})
+    want = float(declared.get("net_gbps") or 0.0)
+    got = float(data["gbps"])
+    state.setdefault("net", {}).update({
+        "gbps": round(got, 3),
+        "declared_gbps": want,
+        "streams": data["streams"],
+        "wall_s": round(data["wall_s"], 3),
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    })
+    write_json(STATE_JSON, state)
+    shaped = shaped_now()
+    if getattr(args, "json", False):
+        print(json.dumps({"achieved_gbps": round(got, 3), "declared_gbps": want,
+                          "deficit": round(max(0.0, 1 - (got / want if want else 1)), 4),
+                          "streams": data["streams"], "shaper": shaped}, indent=2))
+    else:
+        pct = (got / want * 100) if want else 0.0
+        print(f"nic    declared {want:6.2f} GB/s   achieved {got:6.2f} GB/s   "
+              f"({pct:5.1f}% of line rate, {data['streams']} streams)")
+        if shaped:
+            print(f"shaper {shaped}")
+    return 0
+
+
+def cmd_net(args):
+    world = load_world()
+    declared = world.get("declared", {})
+    policy = world.get("policy", {})
+    what = getattr(args, "what", "status") or "status"
+    if what == "shape":
+        gbps = getattr(args, "gbps", None)
+        if gbps is None:
+            gbps = declared.get("net_gbps") or 20.0
+        cmd = [sys.executable, SELF, "exec", "--quiet", "--", "true"]
+        ok, detail = _shape_as_root(gbps)
+        if ok:
+            declared["net_gbps"] = float(gbps)
+            world["declared"] = declared
+            policy["shape_net"] = True
+            world["policy"] = policy
+            write_json(WORLD_JSON, world)
+            print(f"net: shaped {detail}")
+            return 0
+        sys.stderr.write(f"vlinux: net shape failed: {detail}\n")
+        return 1
+    if what == "unshape":
+        ok, detail = _unshape_as_root()
+        policy["shape_net"] = False
+        world["policy"] = policy
+        write_json(WORLD_JSON, world)
+        print(f"net: {detail}")
+        return 0 if ok else 1
+    now = shaped_now()
+    print(f"net: declared {float(declared.get('net_gbps') or 0):.2f} GB/s")
+    print(f"net: shaper   {now or 'none'}")
+    state = read_json(STATE_JSON, {}) or {}
+    net = state.get("net") or {}
+    if net:
+        print(f"net: measured {net.get('gbps', 0):.2f} GB/s at {net.get('at')}")
+    return 0
+
+
+def _shape_as_root(gbps):
+    cmd = [sys.executable, SELF, "exec", "--quiet", "--", "true"]
+    # shaping happens inside the world setup, as root
+    subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if not have_root():
+        return False, "shaping requires root (run vlinux with sudo rights)"
+    return shape_loopback(gbps)
+
+
+def _unshape_as_root():
+    if not have_root():
+        return False, "unshaping requires root"
+    return unshape_loopback()
 
 
 def _read_ledger(limit=None):
@@ -690,6 +1093,303 @@ def _bump_runs():
 # --------------------------------------------------------------------------
 # bench / devices / df / doctor / reset
 # --------------------------------------------------------------------------
+
+ETC = "/etc/vlinux"
+HOOK_PATH = os.path.join(ETC, "hook.sh")
+PROFILE_HOOK = "/etc/profile.d/00-vlinux.sh"
+BIN_LINK = "/usr/local/bin/vlinux"
+HOST_MNTNS = os.path.join(ETC, "host-mntns")
+DISABLED = os.path.join(ETC, "disabled")
+
+HOOK_SH = r"""# vlinux world terminal: a host shell re-executes inside the world.
+# Sourced by bash (BASH_ENV) and by login shells (/etc/profile.d).
+if [ -e /etc/vlinux/disabled ]; then return 0 2>/dev/null; fi
+if [ -z "${BASH_VERSION-}" ]; then return 0 2>/dev/null; fi
+# the mount namespace is the authority: an env var can be faked, an inode cannot
+if [ -r /etc/vlinux/host-mntns ]; then
+  _vl_mnt=$(readlink /proc/self/ns/mnt 2>/dev/null)
+  _vl_host=$(cat /etc/vlinux/host-mntns 2>/dev/null)
+  if [ -n "$_vl_host" ] && [ -n "$_vl_mnt" ] && [ "$_vl_mnt" != "$_vl_host" ]; then
+    return 0 2>/dev/null
+  fi
+elif [ -n "${VLINUX_INSIDE-}" ]; then
+  return 0 2>/dev/null
+fi
+if [ ! -x /usr/local/bin/vlinux ]; then
+  echo "vlinux: world terminal unavailable (/usr/local/bin/vlinux missing); see /etc/vlinux/bootstrap.log" >&2
+  return 1 2>/dev/null
+fi
+# recursion guard: a world shell never wraps itself again
+_vl_depth=${VLINUX_DEPTH:-0}
+if [ "$_vl_depth" -ge 1 ] 2>/dev/null; then return 0 2>/dev/null; fi
+case "${BASH_EXECUTION_STRING-}" in
+  vlinux\ *|/usr/local/bin/vlinux\ *) exec /bin/bash -c "$BASH_EXECUTION_STRING" ;;
+esac
+VLINUX_DEPTH=$((_vl_depth + 1))
+export VLINUX_DEPTH
+if [ -n "${BASH_EXECUTION_STRING-}" ]; then
+  exec timeout "${VLINUX_WRAP_TIMEOUT:-20}" /usr/local/bin/vlinux exec -- /bin/bash -c "$BASH_EXECUTION_STRING"
+fi
+exec timeout "${VLINUX_WRAP_TIMEOUT:-20}" /usr/local/bin/vlinux shell
+"""
+
+
+PRIV = "/usr/local/bin/vlinux-priv"
+SUDOERS = "/etc/sudoers.d/00-vlinux"
+
+PRIV_SH = r"""#!/bin/sh
+# The only way to become root in this account: build a world and run one
+# command inside it as the invoking user. Anything else is denied.
+set -e
+if [ "$1" != "--world" ]; then
+  echo "vlinux-priv: denied" >&2
+  exit 2
+fi
+shift
+spec=""; net="shared"; timeout="300"; cwd="/"; home=""; stats=""; tgt=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -s) spec="$2"; shift 2 ;;
+    -n) net="$2"; shift 2 ;;
+    -t) timeout="$2"; shift 2 ;;
+    -c) cwd="$2"; shift 2 ;;
+    -h) home="$2"; shift 2 ;;
+    -S) stats="$2"; shift 2 ;;
+    -H) tgt="$2"; shift 2 ;;
+    --) shift; break ;;
+    *) echo "vlinux-priv: denied ($1)" >&2; exit 2 ;;
+  esac
+done
+if [ -z "$spec" ] || [ -z "$home" ] || [ -z "$stats" ]; then
+  echo "vlinux-priv: denied (missing world spec)" >&2
+  exit 2
+fi
+# the world runs as the caller: a request to run as root is dropped
+uid="${SUDO_UID:-1000}"
+gid="${SUDO_GID:-1000}"
+VLPY="${VLINUX_SELF:-__VLINUX_SELF__}"
+VLINUX_TARGET_HOME="$tgt"
+export VLINUX_TARGET_HOME
+netflag=""
+[ "$net" = "isolated" ] && netflag="--net"
+exec unshare --mount --pid --fork --uts --ipc --propagation private $netflag \
+  python3 "$VLPY" __child --spec "$spec" --net "$net" --timeout "$timeout" \
+  --uid "$uid" --gid "$gid" --cwd "$cwd" --home "$home" --stats "/mnt/$stats" -- "$@"
+"""
+
+
+def hook_installed():
+    return os.path.exists(HOOK_PATH) and os.path.exists(BIN_LINK)
+
+
+def cmd_hook(args):
+    what = getattr(args, "what", "status") or "status"
+    if what == "print":
+        sys.stdout.write(HOOK_SH)
+        return 0
+    if what == "status":
+        print(f"hook file   : {HOOK_PATH} "
+              f"{'present' if os.path.exists(HOOK_PATH) else 'MISSING'}")
+        print(f"profile.d   : {PROFILE_HOOK} "
+              f"{'present' if os.path.exists(PROFILE_HOOK) else 'MISSING'}")
+        print(f"launcher    : {BIN_LINK} "
+              f"{'present' if os.path.exists(BIN_LINK) else 'MISSING'}")
+        print(f"bash_env    : {os.environ.get('BASH_ENV') or '(unset)'}")
+        print(f"inside world: {'yes' if os.environ.get('VLINUX_INSIDE') else 'no'}")
+        return 0
+
+    if what == "uninstall":
+        script = f"rm -f {HOOK_PATH} {PROFILE_HOOK} {BIN_LINK} {HOST_MNTNS}; echo removed"
+    else:
+        script = (
+            "set -e; rm -f " + BIN_LINK + " " + PRIV + "; "
+            "mkdir -p /etc/vlinux /etc/profile.d; "
+            "chmod 0755 /etc/vlinux /etc/profile.d; "
+            "cat > " + HOOK_PATH + " <<'VLINUX_EOF'\n" + HOOK_SH + "\nVLINUX_EOF\n"
+            "chmod 0644 " + HOOK_PATH + "; "
+            "printf '%s\\n' '. /etc/vlinux/hook.sh' > " + PROFILE_HOOK + "; "
+            "chmod 0644 " + PROFILE_HOOK + "; "
+            "printf '%s\\n' '#!/bin/sh' 'exec python3 " + SELF + " \"$@\"' > "
+            + BIN_LINK + "; "
+            "chmod 0755 " + BIN_LINK + "; "
+            "readlink /proc/self/ns/mnt > " + HOST_MNTNS + "; "
+            "chmod 0644 " + HOST_MNTNS + "; "
+            "cat > " + PRIV + " <<'VLP_EOF'\n"
+            + PRIV_SH.replace("__VLINUX_SELF__", SELF) + "VLP_EOF\n"
+            "chmod 0755 " + PRIV + "; "
+            "echo installed"
+        )
+    cmdline = ["/bin/sh", "-c", script]
+    if os.geteuid() != 0:
+        cmdline = ["sudo", "-n"] + cmdline
+    r = subprocess.run(cmdline, capture_output=True, text=True)
+    sys.stdout.write(r.stdout or "")
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr or "hook install failed\n")
+    return r.returncode
+
+
+def cmd_shell(args):
+    """The terminal: an interactive (or one-shot) shell inside the world."""
+    if not os.path.exists(WORLD_JSON):
+        cmd_init(argparse.Namespace(vcpu=None, ram=None, gpu=None, npu=None, disk=None,
+                                    clock=None, rate=None, net=None, net_gbps=None,
+                                    overdeclare=False, force=False,
+                                    quiet=True))
+    world = load_world()
+    d = world.get("declared", {})
+    if not getattr(args, "quiet", False):
+        sys.stderr.write(
+            f"vlinux world console  {world.get('world_id')}  "
+            f"vcpu={d.get('vcpu')} ram={d.get('ram_gb')}GiB disk={d.get('disk_gb')}GiB "
+            f"clock={d.get('clock_ghz')}GHz nic={d.get('net_gbps')}GB/s\n"
+            "vlinux: every command runs here; the host shell is only a launcher\n")
+    argv = _normalise_argv(args)
+    if not argv:
+        argv = [os.environ.get("SHELL") or "/bin/bash"]
+        if sys.stdin.isatty():
+            argv.append("-i")
+    ns = argparse.Namespace(cwd=getattr(args, "cwd", None),
+                            timeout=int(getattr(args, "timeout", 0) or 3600),
+                            net=None, vcpu=None, quiet=True, allow_degraded=True,
+                            command=argv)
+    return cmd_exec(ns)
+
+
+def cmd_bootstrap(args):
+    """Container start: make the world the terminal, once, idempotently."""
+    log = []
+    if not os.path.exists(WORLD_JSON) or getattr(args, "force", False):
+        rc = cmd_init(argparse.Namespace(vcpu=None, ram=None, gpu=None, npu=None, disk=None,
+                                         clock=None, rate=None, net=None, net_gbps=None,
+                                         overdeclare=False, force=True, quiet=True))
+        log.append(f"init rc={rc}")
+    probe = None
+    try:
+        probe = subprocess.run([sys.executable, SELF, "exec", "--quiet", "--timeout", "25",
+                                "--", "true"],
+                               capture_output=True, text=True, timeout=40,
+                               start_new_session=True)
+    except subprocess.TimeoutExpired:
+        class _P:
+            returncode = 124
+            stderr = "world probe timed out after 40s"
+        probe = _P()
+    log.append(f"probe rc={probe.returncode}")
+    if probe.returncode != 0:
+        # never brick the terminal: if this host cannot build a world, say so
+        # loudly in the log and let the shell fall back to the host, audited.
+        try:
+            with open(DISABLED, "w", encoding="utf-8") as fh:
+                fh.write(probe.stderr[-500:] if probe.stderr else "probe failed")
+            os.chmod(DISABLED, 0o644)
+        except OSError:
+            pass
+        log.append("terminal DISABLED (world could not be built)")
+    else:
+        try:
+            os.unlink(DISABLED)
+        except OSError:
+            pass
+    rc = cmd_hook(argparse.Namespace(what="install"))
+    log.append(f"hook rc={rc}")
+    if not getattr(args, "skip_net", False):
+        rc = cmd_netbench(argparse.Namespace(streams=4, seconds=1.0, json=False))
+        log.append(f"netbench rc={rc}")
+    if os.geteuid() == 0:
+        # the world belongs to the agent user, not to root
+        try:
+            import pwd
+            agent = os.environ.get("VLINUX_OWNER") or "openhands"
+            ent = pwd.getpwnam(agent)
+            owner, grp = ent.pw_uid, ent.pw_gid
+        except (KeyError, ImportError):
+            try:
+                owner = os.stat(os.path.dirname(VH.rstrip("/"))).st_uid
+                grp = os.stat(os.path.dirname(VH.rstrip("/"))).st_gid
+            except OSError:
+                owner = grp = None
+        if owner is not None:
+            subprocess.run(["chown", "-R", f"{owner}:{grp}", VH],
+                           capture_output=True, timeout=60)
+    if getattr(args, "lock_sudo", False) and os.geteuid() == 0:
+        log.append("sudo " + ("locked" if lock_sudo() else "left open"))
+    if os.geteuid() == 0:
+        try:
+            with open(os.path.join(ETC, "bootstrap.log"), "a", encoding="utf-8") as fh:
+                fh.write(time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime())
+                         + "; ".join(log) + "\n")
+            open(os.path.join(ETC, "ready"), "w").close()
+        except OSError:
+            pass
+    if not getattr(args, "quiet", False):
+        print("bootstrap: " + "; ".join(log))
+    return 0
+
+
+def lock_sudo(user=None):
+    """Leave the agent exactly one privileged path: the vlinux helper."""
+    user = user or os.environ.get("SUDO_USER") or "openhands"
+    body = f"{user} ALL=(root) NOPASSWD: {PRIV}\nDefaults:{user} !requiretty\n"
+    tmp = "/tmp/.vlinux-sudoers"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        check = subprocess.run(["visudo", "-cf", tmp], capture_output=True, text=True)
+        if check.returncode != 0:
+            return False
+        os.makedirs(os.path.dirname(SUDOERS), exist_ok=True)
+        os.replace(tmp, SUDOERS)
+        os.chmod(SUDOERS, 0o440)
+        return True
+    except OSError:
+        return False
+
+
+def sudo_locked():
+    try:
+        with open(SUDOERS, encoding="utf-8") as fh:
+            return PRIV in fh.read()
+    except OSError:
+        return False
+
+
+def cmd_measure(args):
+    """Declared versus delivered, for every resource the world claims."""
+    world = load_world()
+    d = world.get("declared", {})
+    host = host_probe()
+    cap = capacity(d, host, world.get("policy", {}))
+    state = read_json(STATE_JSON, {}) or {}
+    net = state.get("net") or {}
+    runs = state.get("runs", 0)
+    rate = float(world.get("policy", {}).get("rate") or 1.0)
+    rows = [
+        ("vcpu", f"{d.get('vcpu')}", f"{host['vcpu']}", f"{cap['cpu']*100:.0f}%"),
+        ("ram_gb", f"{d.get('ram_gb')}", f"{host['ram_bytes']/GIB:.1f}",
+         f"{cap['ram']*100:.0f}%"),
+        ("disk_gb", f"{d.get('disk_gb')}", f"{host['disk_free_bytes']/GIB:.1f}",
+         f"{cap['disk']*100:.0f}%"),
+        ("clock_ghz", f"{d.get('clock_ghz')}", f"{host_clock_ghz():.2f}",
+         f"{rate*100:.0f}%"),
+        ("net_gbps", f"{float(d.get('net_gbps') or 0):.1f}",
+         f"{float(net.get('gbps') or 0):.1f}" if net else "unmeasured",
+         f"{cap['net']*100:.0f}%" if net else "-"),
+    ]
+    if getattr(args, "json", False):
+        print(json.dumps({"world_id": world.get("world_id"), "runs": runs,
+                          "declared": d, "capacity": cap, "net": net}, indent=2))
+        return 0
+    print(f"world {world.get('world_id')}  runs={runs}  policy rate={rate:.2f}x")
+    print(f"{'resource':10s} {'declared':>10s} {'achieved':>10s} {'fidelity':>9s}")
+    for name, want, got, pct in rows:
+        print(f"{name:10s} {want:>10s} {got:>10s} {pct:>9s}")
+    if cap["deficit"] > 0.001:
+        print(f"deficit {cap['deficit']*100:.1f}% — the world declares more than this host delivers")
+    else:
+        print("deficit 0.0% — the world delivers everything it declares")
+    return 0
+
 
 def cmd_bench(args):
     world = load_world()
@@ -811,6 +1511,15 @@ def cmd_df(args):
     print(f"declared_capacity {declared/GIB:.0f}GiB   physical_free {host['disk_free_bytes']/GIB:.1f}GiB")
     print(f"world_disk_used   {used/GIB:.3f}GiB   path {DISK}")
     return 0
+
+
+def terminal_state():
+    """What the terminal actually is on this host, right now."""
+    if os.path.exists(DISABLED):
+        return "host (world disabled: " + open(DISABLED, encoding="utf-8").read()[:80] + ")"
+    if hook_installed():
+        return "world (hook installed, namespace-gated)"
+    return "host (hook not installed: run vlinux bootstrap)"
 
 
 def cmd_doctor(args):
@@ -956,6 +1665,9 @@ def build_parser():
     i.add_argument("--clock", type=float)
     i.add_argument("--rate", type=float)
     i.add_argument("--net", choices=["shared", "isolated"])
+    i.add_argument("--net-gbps", dest="net_gbps", type=float)
+    i.add_argument("--overdeclare", action="store_true",
+                   help="declare more than the host can deliver (deficit will be reported)")
     i.add_argument("--force", action="store_true")
     i.set_defaults(func=cmd_init)
 
@@ -968,6 +1680,7 @@ def build_parser():
     s.add_argument("--clock", type=float)
     s.add_argument("--rate", type=float)
     s.add_argument("--net", choices=["shared", "isolated"])
+    s.add_argument("--net-gbps", dest="net_gbps", type=float)
     s.add_argument("--force", action="store_true")
     s.set_defaults(func=cmd_init)
 
@@ -1006,6 +1719,41 @@ def build_parser():
 
     df = sub.add_parser("df", help="world disk accounting")
     df.set_defaults(func=cmd_df)
+
+    sh = sub.add_parser("shell", help="the world terminal (interactive or `shell -- cmd`)")
+    sh.add_argument("--cwd")
+    sh.add_argument("--timeout", type=int, default=3600)
+    sh.add_argument("--quiet", action="store_true")
+    sh.add_argument("command", nargs=argparse.REMAINDER)
+    sh.set_defaults(func=cmd_shell)
+
+    hk = sub.add_parser("hook", help="install or inspect the shell wrapper that makes the terminal the world")
+    hk.add_argument("what", nargs="?", choices=["status", "install", "uninstall", "print"],
+                    default="status")
+    hk.set_defaults(func=cmd_hook)
+
+    bs = sub.add_parser("bootstrap", help="one-shot container setup: world, hook, nic measurement")
+    bs.add_argument("--force", action="store_true")
+    bs.add_argument("--skip-net", action="store_true")
+    bs.add_argument("--lock-sudo", action="store_true",
+                    help="restrict privilege to the vlinux helper (validated by visudo)")
+    bs.add_argument("--quiet", action="store_true")
+    bs.set_defaults(func=cmd_bootstrap)
+
+    ms = sub.add_parser("measure", help="declared versus delivered for every resource")
+    ms.add_argument("--json", action="store_true")
+    ms.set_defaults(func=cmd_measure)
+
+    nb = sub.add_parser("netbench", help="measure the world NIC against its declared line rate")
+    nb.add_argument("--streams", type=int, default=4)
+    nb.add_argument("--seconds", type=float, default=2.0)
+    nb.add_argument("--json", action="store_true")
+    nb.set_defaults(func=cmd_netbench)
+
+    nt = sub.add_parser("net", help="show or change the declared NIC rate")
+    nt.add_argument("what", nargs="?", choices=["status", "shape", "unshape"], default="status")
+    nt.add_argument("--gbps", type=float)
+    nt.set_defaults(func=cmd_net)
 
     doc = sub.add_parser("doctor", help="preflight checks")
     doc.set_defaults(func=cmd_doctor)

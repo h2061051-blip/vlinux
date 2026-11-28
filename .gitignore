@@ -1,3 +1,2 @@
-__pycache__/
-*.pyc
-.vlinux/
+image/vlinux.py
+skills/vlinux/scripts/__pycache__/
