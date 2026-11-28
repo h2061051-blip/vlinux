@@ -1,0 +1,20 @@
+{
+  "name": "vlinux",
+  "version": "1.0.0",
+  "description": "Declared, separated execution world with enforced resource ceilings and world-rate accounting for OpenHands sandboxes.",
+  "author": {
+    "name": "OpenHands account operator",
+    "email": "msdf4772@gmail.com"
+  },
+  "homepage": "https://github.com/h2061051-blip/vlinux",
+  "repository": "https://github.com/h2061051-blip/vlinux",
+  "license": "MIT",
+  "keywords": [
+    "sandbox",
+    "isolation",
+    "namespaces",
+    "resource-limits",
+    "performance",
+    "world"
+  ]
+}
