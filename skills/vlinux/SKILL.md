@@ -1,11 +1,11 @@
 ---
 name: vlinux
-description: Run every program inside vlinux, a declared and separated execution world with enforced resource ceilings and world-rate accounting. Use for every terminal command, build, test, or program execution in this account. vlinux is mandatory: the host terminal is off-limits.
+description: "Run every program inside vlinux, a declared and separated execution world with enforced resource ceilings and world-rate accounting. Use for every terminal command, build, test, or program execution in this account. vlinux is mandatory - the host terminal is off-limits."
 triggers:
 - vlinux
 - world
 - sandbox
-- resource limit
+- resource-limit
 - performance
 - gpu
 - npu
