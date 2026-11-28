@@ -752,6 +752,15 @@ def run_degraded(world, argv, cwd, timeout, env):
             ru.ru_utime + ru.ru_stime, ru.ru_maxrss)
 
 
+def _priv_current():
+    """The installed helper must be the one this release renders."""
+    try:
+        with open(PRIV, encoding="utf-8") as fh:
+            return fh.read() == PRIV_SH.replace("__VLINUX_SELF__", SELF)
+    except OSError:
+        return False
+
+
 def cmd_exec(args):
     if not os.path.exists(WORLD_JSON):
         cmd_init(argparse.Namespace(vcpu=None, ram=None, gpu=None, npu=None, disk=None,
@@ -787,7 +796,7 @@ def cmd_exec(args):
 
     force_fail = (["--force-fail"]
                   if os.environ.get("VLINUX_FORCE_SETUP_FAIL") == "1" else [])
-    if os.path.exists(PRIV) and os.geteuid() != 0:
+    if os.path.exists(PRIV) and os.geteuid() != 0 and _priv_current():
         # the only privileged path: a helper that refuses everything else
         cmd = sudo_prefix() + [
             PRIV, "--world",
@@ -1228,7 +1237,8 @@ def cmd_hook(args):
 
     if what == "uninstall":
         script = ("if [ -e /bin/dash ]; then rm -f /bin/sh; ln -s dash /bin/sh; fi; "
-                  f"rm -f {HOOK_PATH} {PROFILE_HOOK} {BIN_LINK} {HOST_MNTNS}; echo removed")
+                  f"rm -f {HOOK_PATH} {PROFILE_HOOK} {BIN_LINK} {PRIV} {HOST_MNTNS}; "
+                  "echo removed")
     else:
         script = (
             "set -e; rm -f " + BIN_LINK + " " + PRIV + "; "
