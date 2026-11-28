@@ -29,3 +29,21 @@ Honest limits:
 - direct `execve` of a binary (any program that is not bash/sh/`-c`) still runs on
   the host; closing that needs a container image, which needs a token with
   `packages:write` (GHCR push is currently denied for the fine-grained PAT).
+
+## Declared world (2026-11-28, rev 19)
+
+`vlinux init` (or `bootstrap`) declares a machine bigger than the host and pays
+for the gap in **time**: `dilation` wall seconds per world second.
+
+- throughput components (vcpu, clock, NIC) are delivered per world-second,
+  exactly: `achieved_world = achieved_wall x dilation`
+- capacity components (RAM, disk) are clamped to the host, since capacity cannot
+  be dilated and pretending otherwise would be a lie
+- `vlinux bench` runs real programs inside the world (CPU saturation across the
+  machine's real cores, NIC, disk) and scores each row; `vlinux measure` prints
+  the same rows, and `netbench` prints wall/world/fidelity with the shaper line.
+
+Measured on this host: declared 8 vCPU / 3.0 GHz / 20 GB/s / 13 GiB / 37 GB,
+dilation 3.98x, bench 99-100% on every throughput row, NIC `tbf rate 160Gbit`.
+The machine's real parallel ceiling is measured (`aggregate/single`), not read
+from `nproc`; a 4-thread SMT box lands around 2.3 core-equivalents.

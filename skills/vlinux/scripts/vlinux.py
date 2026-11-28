@@ -1151,13 +1151,9 @@ if __name__ == "__main__":
 
 def _bench_net(secs=1.0):
     """The shaped NIC rate, measured inside the world right now."""
-    script = os.path.join(RUN, "netbench.py")
     try:
-        with open(script, "w", encoding="utf-8") as fh:
-            fh.write(NETBENCH_SRC)
-        os.chmod(script, 0o755)
         r = subprocess.run([sys.executable, SELF, "exec", "--quiet", "--timeout", "60", "--",
-                            "python3", script, "4", str(max(0.5, secs))],
+                            "python3", "-c", NETBENCH_SRC, "4", str(max(0.5, secs))],
                            capture_output=True, text=True, timeout=90)
         for line in reversed((r.stdout or "").strip().splitlines()):
             if line.strip().startswith("{"):
@@ -1177,16 +1173,12 @@ def cmd_bench(args):
     declared = world["declared"]
     policy = world.get("policy", {})
     dil = float(policy.get("dilation") or 1.0)
-    script = os.path.join(RUN, "bench.py")
-    with open(script, "w", encoding="utf-8") as fh:
-        fh.write(BENCH_SRC)
-    os.chmod(script, 0o755)
     secs = float(getattr(args, "seconds", 0) or 1.0)
     # saturate the machine with as many real workers as it has cores: that is
     # the throughput ceiling the world can honestly deliver
     workers = max(1, min(int(declared.get("vcpu") or 1), int(host_probe()["vcpu"])))
     r = subprocess.run([sys.executable, SELF, "exec", "--quiet", "--timeout", "120", "--",
-                        "python3", script, str(secs), str(workers), "/srv"],
+                        "python3", "-c", BENCH_SRC, str(secs), str(workers), "/srv"],
                        capture_output=True, text=True, timeout=180)
     data = None
     for line in reversed((r.stdout or "").strip().splitlines()):
@@ -1250,13 +1242,9 @@ def cmd_bench(args):
 def cmd_netbench(args):
     world = load_world()
     ensure_layout()
-    script = os.path.join(RUN, "netbench.py")
-    with open(script, "w", encoding="utf-8") as fh:
-        fh.write(NETBENCH_SRC)
-    os.chmod(script, 0o755)
     streams = int(getattr(args, "streams", 0) or 4)
     secs = float(getattr(args, "seconds", 0) or 2.0)
-    cmd = [sys.executable, SELF, "exec", "--quiet", "--", "python3", script,
+    cmd = [sys.executable, SELF, "exec", "--quiet", "--", "python3", "-c", NETBENCH_SRC,
            str(streams), str(secs)]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
     data = None
