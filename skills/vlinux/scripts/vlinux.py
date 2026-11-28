@@ -831,6 +831,9 @@ def run_degraded(world, argv, cwd, timeout, env):
     `degraded: true`, so the exception is always visible and auditable.
     """
     t0 = time.monotonic()
+    # the shell wrappers must not re-enter the world here: this path is the
+    # audited host exception, and recursion would fail it a second time
+    env = dict(env or os.environ, VLINUX_DEPTH="1")
     pid = os.fork()
     if pid == 0:
         try:
