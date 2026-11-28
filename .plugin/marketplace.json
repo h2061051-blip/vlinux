@@ -9,24 +9,15 @@
     "maintainer": "OpenHands account operator",
     "homepage": "https://github.com/h2061051-blip/vlinux"
   },
-  "plugins": [
+  "plugins": [],
+  "skills": [
     {
       "name": "vlinux",
       "source": "./skills/vlinux",
       "description": "Run every program inside vlinux, a declared and separated execution world with enforced resource ceilings and world-rate accounting. Mandatory for all terminal work in this account.",
       "category": "execution",
       "defaultEnabled": true,
-      "keywords": [
-        "vlinux",
-        "world",
-        "sandbox",
-        "isolation",
-        "namespaces",
-        "resource-limits",
-        "performance",
-        "gpu",
-        "npu"
-      ]
+      "keywords": ["vlinux", "world", "sandbox", "isolation", "namespaces", "resource-limits", "performance", "gpu", "npu"]
     }
   ]
 }
