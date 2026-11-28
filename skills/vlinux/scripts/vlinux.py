@@ -91,6 +91,30 @@ DEFAULT_POLICY = {
     "mask_host_paths": True,
 }
 
+BASH_WRAPPER = r"""#!/bin/dash
+# vlinux: a host `bash -c` re-executes inside the world. Scripts run native.
+[ -e /etc/vlinux/disabled ] && exec /bin/bash.vlinux-real "$@"
+[ "$(id -u)" = 0 ] && exec /bin/bash.vlinux-real "$@"
+[ "${VLINUX_DEPTH:-0}" -ge 1 ] 2>/dev/null && exec /bin/bash.vlinux-real "$@"
+_wrap=0
+for _a in "$@"; do
+  case "$_a" in
+    -c) _wrap=1; break ;;
+    -*) continue ;;
+    *) break ;;
+  esac
+done
+[ "$_wrap" = 1 ] || exec /bin/bash.vlinux-real "$@"
+if [ -r /etc/vlinux/host-mntns ]; then
+  [ "$(cat /etc/vlinux/host-mntns)" = "$(readlink /proc/self/ns/mnt)" ] || exec /bin/bash.vlinux-real "$@"
+else
+  exec /bin/bash.vlinux-real "$@"
+fi
+VLINUX_DEPTH=1
+export VLINUX_DEPTH
+exec timeout "${VLINUX_WRAP_TIMEOUT:-20}" /usr/local/bin/vlinux exec -- /bin/bash.vlinux-real "$@"
+"""
+
 SH_WRAPPER = r"""#!/bin/dash
 # vlinux: a host `sh -c` re-executes inside the world. Scripts run native.
 [ -e /etc/vlinux/disabled ] && exec /bin/dash "$@"
@@ -557,8 +581,10 @@ def _install_iproute2(timeout=120):
     if os.path.exists(marker):
         return _tc() is not None
     try:
-        subprocess.run(["apt-get", "install", "-y", "-qq", "--no-install-recommends",
-                        "iproute2"], timeout=timeout, capture_output=True)
+        cmd = ["apt-get", "install", "-y", "-qq", "--no-install-recommends", "iproute2"]
+        if os.geteuid() != 0:
+            cmd = ["sudo", "-n"] + cmd
+        subprocess.run(cmd, timeout=timeout, capture_output=True)
     except (OSError, subprocess.SubprocessError):
         pass
     ok = _tc() is not None
@@ -1170,6 +1196,7 @@ PRIV_SH = r"""#!/bin/sh
 set -e
 if [ "$1" = "--unhook" ]; then
   # recovery door: restore the native terminal, keep nothing behind
+  if [ -x /bin/bash.vlinux-real ]; then rm -f /bin/bash; cp -a /bin/bash.vlinux-real /bin/bash; fi
   if [ -x /bin/dash ]; then rm -f /bin/sh; ln -s dash /bin/sh; fi
   rm -f /etc/vlinux/hook.sh /etc/profile.d/00-vlinux.sh /etc/vlinux/host-mntns
   echo "vlinux-priv: unhooked"
@@ -1236,7 +1263,9 @@ def cmd_hook(args):
         return 0
 
     if what == "uninstall":
-        script = ("if [ -e /bin/dash ]; then rm -f /bin/sh; ln -s dash /bin/sh; fi; "
+        script = ("if [ -x /bin/bash.vlinux-real ]; then rm -f /bin/bash; "
+                  "cp -a /bin/bash.vlinux-real /bin/bash; fi; "
+                  "if [ -e /bin/dash ]; then rm -f /bin/sh; ln -s dash /bin/sh; fi; "
                   f"rm -f {HOOK_PATH} {PROFILE_HOOK} {BIN_LINK} {PRIV} {HOST_MNTNS}; "
                   "echo removed")
     else:
@@ -1261,6 +1290,11 @@ def cmd_hook(args):
             "rm -f /bin/sh; "
             "cat > /bin/sh <<'VLINUX_SH_EOF'\n" + SH_WRAPPER + "VLINUX_SH_EOF\n"
             "chmod 0755 /bin/sh; "
+            "_bash=$(readlink -f /bin/bash); "
+            "if [ ! -x /bin/bash.vlinux-real ]; then cp -a \"$_bash\" /bin/bash.vlinux-real; fi; "
+            "rm -f /bin/bash; "
+            "cat > /bin/bash <<'VLINUX_BASH_EOF'\n" + BASH_WRAPPER + "VLINUX_BASH_EOF\n"
+            "chmod 0755 /bin/bash; "
             "echo installed"
         )
     cmdline = ["/bin/bash", "-c", script]
@@ -1400,7 +1434,10 @@ def lock_sudo(user=None):
         # /etc/sudoers.d belongs to root: install it through the door we replace
         inst = subprocess.run(
             ["sudo", "-n", "sh", "-c",
-             f"install -m 0440 -o root -g root {tmp} {SUDOERS} && visudo -c -q"],
+             f"install -m 0440 -o root -g root {tmp} {SUDOERS} && "
+             f"cp -a /etc/sudoers /etc/sudoers.vlinux.bak && "
+             f"sed -i -E 's|^[[:space:]]*({user}[[:space:]]+ALL=\\(ALL\\)[[:space:]]+NOPASSWD:[[:space:]]*ALL)[[:space:]]*$|# (vlinux) \\1|' /etc/sudoers && "
+             f"(visudo -c -q || (cp -a /etc/sudoers.vlinux.bak /etc/sudoers; exit 3))"],
             capture_output=True, text=True, timeout=60)
         if inst.returncode != 0:
             return False
