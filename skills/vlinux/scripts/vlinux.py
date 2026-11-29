@@ -301,6 +301,7 @@ LIFETIME_SPEC = {
     "vcpu": 150, "ram_gb": 150, "gpu": 3, "npu": 3,
     "disk_gb": 1000, "net_gbps": 20.0,
 }
+V50_SPEC = dict(LIFETIME_SPEC, vcpu=50)
 
 CAPACITY_CACHE = None
 
@@ -385,8 +386,8 @@ def declared_for_host(host, asked=None, spec="host"):
     phys_vcpu = int(host["vcpu"])
     phys_clock = round(host_clock_ghz(), 2)
     line = float(host.get("line_gbps") or measured_line_rate())
-    if spec == "lifetime":
-        d.update(LIFETIME_SPEC)
+    if spec in ("lifetime", "v50"):
+        d.update(V50_SPEC if spec == "v50" else LIFETIME_SPEC)
         d["clock_ghz"] = phys_clock
     elif spec == "max":
         # twice the work this machine really does in parallel, and a 20 GB/s NIC
@@ -1097,9 +1098,9 @@ def cmd_exec(args):
     if not args.quiet:
         cap = capacity(world["declared"], host_probe(), world.get("policy", {}))
         sys.stderr.write(
-            f"[vlinux] exit={rc} host={record['host_wall_s']:.3f}s "
-            f"world={record['world_wall_s']:.3f}s cpu={record['host_cpu_s']:.3f}s "
-            f"maxrss={record['maxrss_kb']//1024}MiB rate={record['rate']:.2f}x "
+            f"[vlinux] exit={rc} world={record['world_wall_s']:.3f}s "
+            f"cpu={record['world_cpu_s']:.3f}s "
+            f"maxrss={record['maxrss_kb']//1024}MiB clock={cap['dilation']:.2f}x "
             f"deficit={cap['deficit']*100:.0f}%"
             + (f" nic={cap['net_gbps']:.2f}/{cap['net_declared_gbps']:.0f}GB/s"
                if cap.get("net_gbps") else "")
@@ -2286,7 +2287,7 @@ def build_parser():
     i.add_argument("--clock", type=float)
     i.add_argument("--rate", type=float)
     i.add_argument("--net", choices=["shared", "isolated"])
-    i.add_argument("--spec", choices=["lifetime", "max", "host"], default="lifetime",
+    i.add_argument("--spec", choices=["lifetime", "v50", "max", "host"], default="lifetime",
                    help="max declares a big machine (time-dilated); host declares this one")
     i.add_argument("--net-gbps", dest="net_gbps", type=float)
     i.add_argument("--overdeclare", action="store_true",
@@ -2358,7 +2359,7 @@ def build_parser():
     bs = sub.add_parser("bootstrap", help="one-shot container setup: world, hook, nic measurement")
     bs.add_argument("--force", action="store_true")
     bs.add_argument("--skip-net", action="store_true")
-    bs.add_argument("--spec", choices=("lifetime", "max", "host"), default="lifetime",
+    bs.add_argument("--spec", choices=("lifetime", "v50", "max", "host"), default="lifetime",
                     help="max declares a big machine (time-dilated); host declares this one")
     bs.add_argument("--lock-sudo", dest="lock_sudo", action="store_true", default=None,
                     help="restrict privilege to the vlinux helper (default)")
