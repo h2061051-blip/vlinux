@@ -1161,6 +1161,11 @@ def cmd_exec(args):
     env["VLINUX_TARGET_HOME"] = os.path.expanduser("~")
     env["VLINUX_TARGET_USER"] = os.environ.get("USER", "openhands")
     env["VLINUX_STATS"] = stats_path
+    # the depth counter is what stops a shell from wrapping itself forever
+    try:
+        env["VLINUX_DEPTH"] = str(int(env.get("VLINUX_DEPTH") or 0) + 1)
+    except ValueError:
+        env["VLINUX_DEPTH"] = "1"
     env["VLINUX_TARGET_HOME"] = os.environ.get("HOME") or ""
     env["VLINUX_SELF"] = SELF
 
