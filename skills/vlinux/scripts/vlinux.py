@@ -142,6 +142,7 @@ done
 # No world yet: the installer itself must run on the host, natively.
 [ -r /etc/vlinux/host-mntns ] || exec /bin/bash.vlinux-real "$@"
 [ "$(cat /etc/vlinux/host-mntns)" = "$(readlink /proc/self/ns/mnt)" ] || exec /bin/bash.vlinux-real "$@"
+if [ -t 0 ] && [ -r /etc/vlinux/motd ]; then cat /etc/vlinux/motd; fi
 [ -t 0 ] && export PS1='\[\e[38;5;45m\](vlinux:\h)\[\e[0m\] \u@\w\$ '
 VLINUX_DEPTH=1
 export VLINUX_DEPTH
@@ -1915,12 +1916,11 @@ def cmd_hook(args):
     else:
         script = (
             "set -e; rm -f " + BIN_LINK + " " + PRIV + "; "
-            "mkdir -p /etc/vlinux /etc/profile.d; "
-            "chmod 0755 /etc/vlinux /etc/profile.d; "
+            "mkdir -p /etc/vlinux; "
+            "chmod 0755 /etc/vlinux; "
+            "rm -f " + PROFILE_HOOK + "; "
             "cat > " + HOOK_PATH + " <<'VLINUX_EOF'\n" + HOOK_SH + "\nVLINUX_EOF\n"
             "chmod 0644 " + HOOK_PATH + "; "
-            "printf '%s\\n' '. /etc/vlinux/hook.sh' > " + PROFILE_HOOK + "; "
-            "chmod 0644 " + PROFILE_HOOK + "; "
             "printf '%s\\n' '#!/bin/sh' 'exec python3 " + SELF + " \"$@\"' > "
             + BIN_LINK + "; "
             "chmod 0755 " + BIN_LINK + "; "
@@ -2028,6 +2028,11 @@ def cmd_machine(args):
     cg = world.get("cgroup", {}) or {}
     for name, rc in report:
         print(f"vlinux: {name} rc={rc}")
+    motd = ("vlinux " + str(world.get("world_id")) + "   "
+            + f"{d.get('vcpu')} vcpu  {d.get('ram_gb')} GiB  {d.get('gpu')} gpu  "
+            + f"{d.get('npu')} npu  {float(d.get('net_gbps') or 0):.1f} GB/s\n")
+    _root_sh("mkdir -p /etc/vlinux && printf '%s' '" + motd + "' > /etc/vlinux/motd"
+             " && chmod 0644 /etc/vlinux/motd")
     print(f"vlinux: machine {d.get('vcpu')} vcpu / {d.get('ram_gb')} GiB / "
           f"{d.get('disk_gb')} GiB / {d.get('gpu')} gpu / {d.get('npu')} npu / "
           f"{float(d.get('net_gbps') or 0):.1f} GB/s  cgroup={cg.get('path') or 'none'}")
