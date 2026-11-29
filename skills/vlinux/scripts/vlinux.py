@@ -143,6 +143,7 @@ done
 [ -r /etc/vlinux/host-mntns ] || exec /bin/bash.vlinux-real "$@"
 [ "$(cat /etc/vlinux/host-mntns)" = "$(readlink /proc/self/ns/mnt)" ] || exec /bin/bash.vlinux-real "$@"
 if [ -t 0 ] && [ -r /etc/vlinux/motd ]; then cat /etc/vlinux/motd; fi
+if [ -t 0 ] && [ $# -eq 0 ] && [ -r /etc/vlinux/bashrc ]; then set -- --rcfile /etc/vlinux/bashrc; fi
 [ -t 0 ] && export PS1='\[\e[38;5;45m\](vlinux:\h)\[\e[0m\] \u@\w\$ '
 VLINUX_DEPTH=1
 export VLINUX_DEPTH
@@ -2031,7 +2032,19 @@ def cmd_machine(args):
     motd = ("vlinux " + str(world.get("world_id")) + "   "
             + f"{d.get('vcpu')} vcpu  {d.get('ram_gb')} GiB  {d.get('gpu')} gpu  "
             + f"{d.get('npu')} npu  {float(d.get('net_gbps') or 0):.1f} GB/s\n")
+    # the world has its own /etc, so the rc file lives in both places
+    try:
+        wroot = (read_json(WORLD_JSON) or {}).get("root") or WORLDROOT
+        os.makedirs(os.path.join(wroot, "etc", "vlinux"), exist_ok=True)
+        with open(os.path.join(wroot, "etc", "vlinux", "bashrc"), "w") as fh:
+            fh.write("[ -f /etc/bash.bashrc ] && . /etc/bash.bashrc\n")
+            fh.write("PS1='\\[\\e[38;5;45m\\](vlinux:\\h)\\[\\e[0m\\] \\u@\\w\\$ '\n")
+    except OSError:
+        pass
     _root_sh("mkdir -p /etc/vlinux && printf '%s' '" + motd + "' > /etc/vlinux/motd"
+             " && printf '%s\n' '[ -f /etc/bash.bashrc ] && . /etc/bash.bashrc'"
+             " 'PS1=\"\\[\\e[38;5;45m\\](vlinux:\\h)\\[\\e[0m\\] \\u@\\w\\$ \"'"
+             " > /etc/vlinux/bashrc && chmod 0644 /etc/vlinux/bashrc"
              " && chmod 0644 /etc/vlinux/motd")
     print(f"vlinux: machine {d.get('vcpu')} vcpu / {d.get('ram_gb')} GiB / "
           f"{d.get('disk_gb')} GiB / {d.get('gpu')} gpu / {d.get('npu')} npu / "
