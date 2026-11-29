@@ -142,6 +142,7 @@ done
 # No world yet: the installer itself must run on the host, natively.
 [ -r /etc/vlinux/host-mntns ] || exec /bin/bash.vlinux-real "$@"
 [ "$(cat /etc/vlinux/host-mntns)" = "$(readlink /proc/self/ns/mnt)" ] || exec /bin/bash.vlinux-real "$@"
+[ -t 0 ] && export PS1='\[\e[38;5;45m\](vlinux:\h)\[\e[0m\] \u@\w\$ '
 VLINUX_DEPTH=1
 export VLINUX_DEPTH
 if [ "$_wrap" = 1 ]; then
@@ -213,12 +214,22 @@ def read_json(path, default=None):
 
 
 def write_json(path, obj):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(obj, fh, indent=1, sort_keys=True)
-        fh.write("\n")
-    os.replace(tmp, path)
+    """Write atomically, and never fail a run because the path is read-only.
+
+    Inside the world the home directory is mounted read-only on purpose; a
+    measurement that cannot be persisted is still a measurement, so it is
+    reported and dropped rather than turned into an error.
+    """
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, indent=1, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
 
 
 def run(cmd, **kw):
@@ -339,7 +350,7 @@ LIFETIME_SPEC = {
     "vcpu": 150, "ram_gb": 150, "gpu": 3, "npu": 3,
     "disk_gb": 1000, "net_gbps": 20.0,
 }
-V50_SPEC = dict(LIFETIME_SPEC, vcpu=50)
+V50_SPEC = dict(LIFETIME_SPEC, vcpu=50, gpu=4, npu=4, net_gbps=20.0)
 
 CAPACITY_CACHE = None
 
@@ -548,8 +559,14 @@ def capacity(declared, host, policy, hw=None):
 
 def ensure_layout():
     for d in (VH, DISK, RUN):
-        os.makedirs(d, exist_ok=True)
-    os.chmod(RUN, 0o777)
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError:
+            pass
+    try:
+        os.chmod(RUN, 0o777)
+    except OSError:
+        pass
 
 
 CGROUP_ROOT = "/sys/fs/cgroup"
@@ -715,10 +732,11 @@ def cmd_init(args):
     policy = dict(DEFAULT_POLICY)
     dil = dilation_for(declared, host)
     policy["dilation"] = dil
-    if (getattr(args, "spec", "") or "") == "measured":
-        # declared == measured: one world second is one second, no dilation at all
-        policy["dilation"] = 1.0
-        policy["rate"] = 1.0
+    # One world second is one second in every spec. Declared capacity that the
+    # machine lacks is reported as shortfall by `vlinux measure`; it is never
+    # turned into rescaled time.
+    policy["dilation"] = 1.0
+    policy["rate"] = 1.0
     if args.rate is not None:
         policy["rate"] = float(args.rate)
     else:
@@ -1990,6 +2008,32 @@ def cmd_shell(args):
     return cmd_exec(ns)
 
 
+def cmd_machine(args):
+    """Provision this sandbox as a vlinux machine.
+
+    Offline, idempotent, no daemon and no server: it declares the world, puts the
+    declaration into a cgroup, and installs the terminal shim. Everything it
+    needs is the standard library and this file.
+    """
+    ensure_layout()
+    spec = getattr(args, "spec", None) or "measured"
+    report = []
+    if not read_json(WORLD_JSON) or getattr(args, "force", False):
+        r = run([sys.executable, SELF, "init", "--force", "--spec", spec])
+        report.append(("world", r.returncode))
+    r = run([sys.executable, SELF, "hook", "install"])
+    report.append(("terminal", r.returncode))
+    world = read_json(WORLD_JSON) or {}
+    d = world.get("declared", {}) or {}
+    cg = world.get("cgroup", {}) or {}
+    for name, rc in report:
+        print(f"vlinux: {name} rc={rc}")
+    print(f"vlinux: machine {d.get('vcpu')} vcpu / {d.get('ram_gb')} GiB / "
+          f"{d.get('disk_gb')} GiB / {d.get('gpu')} gpu / {d.get('npu')} npu / "
+          f"{float(d.get('net_gbps') or 0):.1f} GB/s  cgroup={cg.get('path') or 'none'}")
+    return 0 if all(rc == 0 for _n, rc in report) else 1
+
+
 def cmd_quickstart(args):
     """Terminal in one command: declare the world, hook the shells, verify.
 
@@ -2562,6 +2606,11 @@ def build_parser():
     hk.add_argument("what", nargs="?", choices=["status", "install", "uninstall", "print"],
                     default="status")
     hk.set_defaults(func=cmd_hook)
+
+    mc = sub.add_parser("machine", help="provision this sandbox as a vlinux machine (offline, idempotent)")
+    mc.add_argument("--spec", choices=["measured", "v50", "lifetime", "max", "host"], default="measured")
+    mc.add_argument("--force", action="store_true")
+    mc.set_defaults(func=cmd_machine)
 
     qs = sub.add_parser("quickstart", help="terminal in one bounded command")
     qs.add_argument("--spec", choices=["measured", "lifetime", "v50", "max", "host"], default="measured")

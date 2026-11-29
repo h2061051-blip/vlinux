@@ -12,7 +12,7 @@
 set -u
 
 VLINUX_HOME=${VLINUX_HOME:-/var/lib/vlinux}
-VLINUX_SPEC=${VLINUX_SPEC:-measured}
+VLINUX_SPEC=${VLINUX_SPEC:-v50}
 VLINUX_LOCK_SUDO=${VLINUX_LOCK_SUDO:-1}
 LOG=/tmp/vlinux-setup.log
 export VLINUX_HOME
@@ -55,7 +55,7 @@ else
 fi
 
 echo "quickstart --spec $VLINUX_SPEC"
-timeout -k 5 200 vlinux quickstart --spec "$VLINUX_SPEC"
+timeout -k 5 200 vlinux machine --spec "$VLINUX_SPEC"
 echo "quickstart rc=$?"
 [ "$VLINUX_LOCK_SUDO" = "1" ] && timeout 60 vlinux hook install --lock-sudo >/dev/null 2>&1
 
