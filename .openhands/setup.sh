@@ -54,11 +54,10 @@ else
   sudo -n chmod 0755 /usr/local/bin/vlinux
 fi
 
-ARGS="--spec $VLINUX_SPEC"
-[ "$VLINUX_LOCK_SUDO" = "1" ] && ARGS="$ARGS --lock-sudo"
-echo "bootstrap $ARGS"
-timeout 240 vlinux bootstrap $ARGS
-echo "bootstrap rc=$?"
+echo "quickstart --spec $VLINUX_SPEC"
+timeout -k 5 200 vlinux quickstart --spec "$VLINUX_SPEC"
+echo "quickstart rc=$?"
+[ "$VLINUX_LOCK_SUDO" = "1" ] && timeout 60 vlinux hook install --lock-sudo >/dev/null 2>&1
 
 timeout 60 vlinux measure 2>&1 | tail -12
 echo "== done $(date -Is) =="

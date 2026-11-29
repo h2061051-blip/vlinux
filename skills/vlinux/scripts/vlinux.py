@@ -48,6 +48,38 @@ import uuid
 SCHEMA = 1
 SELF = os.path.abspath(__file__)
 
+# Fail-open: an interactive shell must never be held hostage by the world. If
+# `vlinux shell` cannot hand back a prompt immediately, the terminal belongs to
+# the user, not to a console loop.
+if sys.argv[1:2] == ["shell"] and not os.environ.get("VLINUX_CONSOLE_OK"):
+    _env = dict(os.environ)
+    _env.pop("BASH_ENV", None)
+    _env["VLINUX_DEPTH"] = "1"
+    try:
+        os.execvpe("/bin/bash", ["bash", "-i"], _env)
+    except OSError:
+        pass
+
+# Emergency bypass: `~/.vlinux/emergency` makes every wrapped command run
+# natively. It exists so a broken world can never take the terminal with it.
+_EMERGENCY = os.path.join(
+    os.environ.get("VLINUX_HOME") or os.path.join(os.path.expanduser("~"), ".vlinux"),
+    "emergency")
+if sys.argv[1:2] == ["exec"] and os.path.exists(_EMERGENCY):
+    _argv = sys.argv[2:]
+    if "--" in _argv:
+        _argv = _argv[_argv.index("--") + 1:]
+    else:
+        _argv = [a for a in _argv if not a.startswith("-")]
+    if _argv:
+        _env = dict(os.environ)
+        _env.pop("BASH_ENV", None)
+        _env["VLINUX_DEPTH"] = "1"
+        try:
+            os.execvpe(_argv[0], _argv, _env)
+        except OSError:
+            pass
+
 def _default_vh():
     """sudo resets HOME; fall back to the invoking user's home."""
     if os.environ.get("VLINUX_HOME"):
@@ -92,10 +124,13 @@ DEFAULT_POLICY = {
 }
 
 BASH_WRAPPER = r"""#!/bin/dash
-# vlinux: a host `bash -c` re-executes inside the world. Scripts run native.
+# vlinux: the terminal is the world. A `bash -c` command runs inside the world,
+# and the shell that issued it always survives: the wrapped command is a child,
+# never an exec, so a timeout or a crash cannot take the session with it.
 [ -e /etc/vlinux/disabled ] && exec /bin/bash.vlinux-real "$@"
 [ "$(id -u)" = 0 ] && exec /bin/bash.vlinux-real "$@"
 [ "${VLINUX_DEPTH:-0}" -ge 1 ] 2>/dev/null && exec /bin/bash.vlinux-real "$@"
+[ -x /usr/local/bin/vlinux ] || exec /bin/bash.vlinux-real "$@"
 _wrap=0
 for _a in "$@"; do
   case "$_a" in
@@ -104,33 +139,37 @@ for _a in "$@"; do
     *) break ;;
   esac
 done
-[ "$_wrap" = 1 ] || exec /bin/bash.vlinux-real "$@"
 if [ -r /etc/vlinux/host-mntns ]; then
   [ "$(cat /etc/vlinux/host-mntns)" = "$(readlink /proc/self/ns/mnt)" ] || exec /bin/bash.vlinux-real "$@"
-else
-  exec /bin/bash.vlinux-real "$@"
 fi
 VLINUX_DEPTH=1
 export VLINUX_DEPTH
-exec timeout "${VLINUX_WRAP_TIMEOUT:-20}" /usr/local/bin/vlinux exec -- /bin/bash.vlinux-real "$@"
+if [ "$_wrap" = 1 ]; then
+  timeout "${VLINUX_WRAP_TIMEOUT:-1800}" /usr/local/bin/vlinux exec -- /bin/bash.vlinux-real "$@"
+  exit $?
+fi
+# interactive: a real bash inside the world; the host shell if that fails
+timeout "${VLINUX_WRAP_TIMEOUT:-1800}" /usr/local/bin/vlinux exec -- /bin/bash.vlinux-real -i \
+  || exec /bin/bash.vlinux-real "$@"
+exit $?
 """
 
 SH_WRAPPER = r"""#!/bin/dash
-# vlinux: a host `sh -c` re-executes inside the world. Scripts run native.
+# vlinux: `sh -c` runs inside the world; the calling shell always survives.
 [ -e /etc/vlinux/disabled ] && exec /bin/dash "$@"
 [ "$(id -u)" = 0 ] && exec /bin/dash "$@"
 [ -n "${VLINUX_DEPTH-}" ] && [ "${VLINUX_DEPTH:-0}" -ge 1 ] && exec /bin/dash "$@"
+[ -x /usr/local/bin/vlinux ] || exec /bin/dash "$@"
 case "${1-}" in -c) ;; *) exec /bin/dash "$@" ;; esac
 if [ -r /etc/vlinux/host-mntns ]; then
   _h=$(cat /etc/vlinux/host-mntns 2>/dev/null)
   _c=$(readlink /proc/self/ns/mnt 2>/dev/null)
   [ "$_h" = "$_c" ] || exec /bin/dash "$@"
-else
-  exec /bin/dash "$@"
 fi
 VLINUX_DEPTH=1
 export VLINUX_DEPTH
-exec timeout "${VLINUX_WRAP_TIMEOUT:-20}" /usr/local/bin/vlinux exec -- /bin/dash "$@"
+timeout "${VLINUX_WRAP_TIMEOUT:-1800}" /usr/local/bin/vlinux exec -- /bin/dash "$@"
+exit $?
 """
 
 MASK_PATHS = [
@@ -401,7 +440,7 @@ def declared_for_host(host, asked=None, spec="host"):
         d["clock_ghz"] = phys_clock
         d["net_gbps"] = line if line > 0 else 20.0
     # capacity cannot be dilated; every profile but `lifetime` declares the box
-    if spec != "lifetime":
+    if spec not in ("lifetime", "v50"):
         d["ram_gb"] = max(1, int(host["ram_bytes"] * 0.85 / GIB))
         d["disk_gb"] = max(1, int(host["disk_free_bytes"] * 0.85 / GIB))
     for k, v in asked.items():
@@ -1075,7 +1114,16 @@ def cmd_exec(args):
         rc, degraded, host_wall = drc, True, dwall
         stats = {"host_wall_s": dwall, "host_cpu_s": dcpu, "maxrss_kb": drss}
 
-    rate = float(world.get("policy", {}).get("rate", 1.0) or 1.0)
+    # `dilation` is declared parallelism / measured parallelism: the factor by
+    # which a program that used the declared machine would finish sooner.
+    rate = float(world.get("policy", {}).get("dilation", 1.0) or 1.0)
+    # World time is honest: only CPU work is dilated by the declared parallel
+    # capacity. I/O waits at the speed the machine actually delivers, so a
+    # command that does no work is never reported as a 50x win.
+    h_wall = float(stats.get("host_wall_s", host_wall) or 0.0)
+    h_cpu = float(stats.get("host_cpu_s", 0.0) or 0.0)
+    w_cpu = h_cpu / rate if rate > 0 else h_cpu
+    w_wall = max(0.0, h_wall - h_cpu) + w_cpu
     record = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "world_id": world["world_id"],
@@ -1083,10 +1131,10 @@ def cmd_exec(args):
         "cwd": cwd,
         "exit": rc,
         "net": net,
-        "host_wall_s": round(stats.get("host_wall_s", host_wall), 4),
-        "host_cpu_s": round(stats.get("host_cpu_s", 0.0), 4),
-        "world_wall_s": round(stats.get("world_wall_s", host_wall / rate), 4),
-        "world_cpu_s": round(stats.get("world_cpu_s", 0.0), 4),
+        "host_wall_s": round(h_wall, 4),
+        "host_cpu_s": round(h_cpu, 4),
+        "world_wall_s": round(w_wall, 4),
+        "world_cpu_s": round(w_cpu, 4),
         "maxrss_kb": int(stats.get("maxrss_kb", 0)),
         "rate": rate,
         "degraded": degraded,
@@ -1096,14 +1144,10 @@ def cmd_exec(args):
     _bump_runs()
 
     if not args.quiet:
-        cap = capacity(world["declared"], host_probe(), world.get("policy", {}))
         sys.stderr.write(
-            f"[vlinux] exit={rc} world={record['world_wall_s']:.3f}s "
-            f"cpu={record['world_cpu_s']:.3f}s "
-            f"maxrss={record['maxrss_kb']//1024}MiB clock={cap['dilation']:.2f}x "
-            f"deficit={cap['deficit']*100:.0f}%"
-            + (f" nic={cap['net_gbps']:.2f}/{cap['net_declared_gbps']:.0f}GB/s"
-               if cap.get("net_gbps") else "")
+            f"[vlinux] exit={rc} wall={h_wall:.3f}s cpu={h_cpu:.3f}s "
+            f"world={w_wall:.3f}s maxrss={record['maxrss_kb']//1024}MiB "
+            f"parallel={rate:.1f}x"
             + (" degraded=1" if degraded else "") + "\n"
         )
     return rc
@@ -1608,38 +1652,14 @@ BIN_LINK = "/usr/local/bin/vlinux"
 HOST_MNTNS = os.path.join(ETC, "host-mntns")
 DISABLED = os.path.join(ETC, "disabled")
 
-HOOK_SH = r"""# vlinux world terminal: a host shell re-executes inside the world.
-# Sourced by bash (BASH_ENV) and by login shells (/etc/profile.d).
+HOOK_SH = r"""# vlinux world terminal: the /bin/bash shim does the wrapping.
+#
+# This file used to re-exec a shell into the world, which meant a slow command
+# could take the whole session down with it. Wrapping now lives in the shim,
+# where the caller always survives. Sourcing this is a no-op by design.
+: "${VLINUX_HOOK_VERSION:=2}"
 if [ -e /etc/vlinux/disabled ]; then return 0 2>/dev/null; fi
-if [ -z "${BASH_VERSION-}" ]; then return 0 2>/dev/null; fi
-# root keeps a native shell: the platform's own setup must not be wrapped
-[ "$(id -u 2>/dev/null)" = 0 ] && return 0 2>/dev/null
-# the mount namespace is the authority: an env var can be faked, an inode cannot
-if [ -r /etc/vlinux/host-mntns ]; then
-  _vl_mnt=$(readlink /proc/self/ns/mnt 2>/dev/null)
-  _vl_host=$(cat /etc/vlinux/host-mntns 2>/dev/null)
-  if [ -n "$_vl_host" ] && [ -n "$_vl_mnt" ] && [ "$_vl_mnt" != "$_vl_host" ]; then
-    return 0 2>/dev/null
-  fi
-elif [ -n "${VLINUX_INSIDE-}" ]; then
-  return 0 2>/dev/null
-fi
-if [ ! -x /usr/local/bin/vlinux ]; then
-  echo "vlinux: world terminal unavailable (/usr/local/bin/vlinux missing); see /etc/vlinux/bootstrap.log" >&2
-  return 1 2>/dev/null
-fi
-# recursion guard: a world shell never wraps itself again
-_vl_depth=${VLINUX_DEPTH:-0}
-if [ "$_vl_depth" -ge 1 ] 2>/dev/null; then return 0 2>/dev/null; fi
-case "${BASH_EXECUTION_STRING-}" in
-  vlinux\ *|/usr/local/bin/vlinux\ *) exec /bin/bash -c "$BASH_EXECUTION_STRING" ;;
-esac
-VLINUX_DEPTH=$((_vl_depth + 1))
-export VLINUX_DEPTH
-if [ -n "${BASH_EXECUTION_STRING-}" ]; then
-  exec timeout "${VLINUX_WRAP_TIMEOUT:-20}" /usr/local/bin/vlinux exec -- /bin/bash -c "$BASH_EXECUTION_STRING"
-fi
-exec timeout "${VLINUX_WRAP_TIMEOUT:-20}" /usr/local/bin/vlinux shell
+return 0 2>/dev/null
 """
 
 
@@ -1820,6 +1840,33 @@ def cmd_shell(args):
     return cmd_exec(ns)
 
 
+def cmd_quickstart(args):
+    """Terminal in one command: declare the world, hook the shells, verify.
+
+    Every stage is bounded, so this returns even on a slow or hostile sandbox.
+    """
+    spec = getattr(args, "spec", "v50") or "v50"
+    steps = [("init", ["init", "--force", "--spec", spec]),
+             ("hook", ["hook", "install"]),
+             ("verify", ["hw", "--verify"])]
+    for name, argv in steps:
+        try:
+            r = subprocess.run([sys.executable, SELF] + argv, capture_output=True,
+                               text=True, timeout=150 if name == "init" else 90)
+            sys.stderr.write(f"vlinux: {name} rc={r.returncode}\n")
+            if r.returncode != 0:
+                sys.stderr.write((r.stderr or r.stdout or "")[-400:] + "\n")
+                return r.returncode
+        except subprocess.TimeoutExpired:
+            sys.stderr.write(f"vlinux: {name} timed out\n")
+            return 124
+    try:
+        subprocess.run([sys.executable, SELF, "attach"], capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        pass
+    return 0
+
+
 def cmd_bootstrap(args):
     """Container start: make the world the terminal, once, idempotently."""
     log = []
@@ -1857,12 +1904,16 @@ def cmd_bootstrap(args):
             pass
     rc = cmd_hook(argparse.Namespace(what="install"))
     log.append(f"hook rc={rc}")
+    sys.stderr.write("vlinux: shells hooked\n")
     if not getattr(args, "skip_net", False):
         rc = cmd_netbench(argparse.Namespace(streams=4, seconds=1.0, json=False))
         log.append(f"netbench rc={rc}")
-    # score real programs against the declaration, once, at start
+    # score real programs against the declaration, once, at start.
+    # Bounded: a slow benchmark must not hold up a terminal that is already live.
     try:
-        cmd_bench(argparse.Namespace(seconds=0.4, json=True, quiet=True))
+        subprocess.run([sys.executable, SELF, "bench", "--seconds", "0.3", "--json"],
+                       capture_output=True, timeout=60, check=False)
+        sys.stderr.write("vlinux: bench done\n")
         b = (read_json(STATE_JSON, {}) or {}).get("bench", {}) or {}
         rows = b.get("rows") or []
         worst = min((r.get("fidelity", 1.0) for r in rows), default=1.0)
@@ -1871,7 +1922,8 @@ def cmd_bootstrap(args):
         log.append("bench skipped")
     # prove the declared machine from inside it: RAM reserved, disk sized, devices up
     try:
-        cmd_hw(argparse.Namespace(verify=True, json=True))
+        subprocess.run([sys.executable, SELF, "hw", "--verify", "--json"],
+                       capture_output=True, timeout=90, check=False)
         hw = (read_json(STATE_JSON, {}) or {}).get("hw", {}) or {}
         log.append(f"hw ram={hw.get('ram_reserved_gb')}GB disk={hw.get('disk_gb')}GB "
                    f"devices={len(hw.get('devices') or [])}")
@@ -2230,18 +2282,14 @@ def cmd_child(args):
     rc = os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else (status >> 8)
     host_wall = time.monotonic() - t0
     cpu = ru.ru_utime + ru.ru_stime
-    rate = float(world.get("policy", {}).get("rate", 1.0) or 1.0)
-    if rate < 0.999:
-        # force the declared world rate: a slower world costs more wall time
-        extra = cpu * (1.0 / rate - 1.0)
-        if extra > 0:
-            time.sleep(extra)
-            host_wall += extra
+    # The clock is never padded. A command ends when it ends; the declared
+    # machine is scored from what the run measured, not from a sleep that
+    # pretends the world is slower than it is.
     stats.update({
         "host_wall_s": round(host_wall, 4),
         "host_cpu_s": round(cpu, 4),
-        "world_wall_s": round(host_wall / rate, 4),
-        "world_cpu_s": round(cpu / rate, 4),
+        "world_wall_s": round(host_wall, 4),
+        "world_cpu_s": round(cpu, 4),
         "maxrss_kb": int(ru.ru_maxrss),
         "exit": rc,
     })
@@ -2355,6 +2403,10 @@ def build_parser():
     hk.add_argument("what", nargs="?", choices=["status", "install", "uninstall", "print"],
                     default="status")
     hk.set_defaults(func=cmd_hook)
+
+    qs = sub.add_parser("quickstart", help="terminal in one bounded command")
+    qs.add_argument("--spec", choices=["lifetime", "v50", "max", "host"], default="v50")
+    qs.set_defaults(func=cmd_quickstart)
 
     bs = sub.add_parser("bootstrap", help="one-shot container setup: world, hook, nic measurement")
     bs.add_argument("--force", action="store_true")
