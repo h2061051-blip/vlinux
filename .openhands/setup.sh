@@ -5,14 +5,14 @@
 # the world and reports world time.
 #
 # Knobs (all optional):
-#   VLINUX_SPEC=lifetime|v50|max|host   world to declare      (default v50)
+#   VLINUX_SPEC=measured|v50|max|host   world to declare  (default measured)
 #   VLINUX_HOME=/var/lib/vlinux         world state directory
 #   VLINUX_LOCK_SUDO=0                  keep native sudo    (default 1 = lock)
 #   VLINUX_SRC=<path or URL>            source to install
 set -u
 
 VLINUX_HOME=${VLINUX_HOME:-/var/lib/vlinux}
-VLINUX_SPEC=${VLINUX_SPEC:-v50}
+VLINUX_SPEC=${VLINUX_SPEC:-measured}
 VLINUX_LOCK_SUDO=${VLINUX_LOCK_SUDO:-1}
 LOG=/tmp/vlinux-setup.log
 export VLINUX_HOME

@@ -424,6 +424,20 @@ def declared_for_host(host, asked=None, spec="host"):
     phys_vcpu = int(host["vcpu"])
     phys_clock = round(host_clock_ghz(), 2)
     line = float(host.get("line_gbps") or measured_line_rate())
+    if spec == "measured":
+        # the declaration IS the measurement: cores, clock, RAM, disk and NIC as
+        # probed, no accelerators, nothing extrapolated.
+        d["vcpu"] = phys_vcpu
+        d["clock_ghz"] = phys_clock
+        d["ram_gb"] = max(1, int(host["ram_bytes"] * 0.85 / GIB))
+        d["disk_gb"] = max(1, int(host["disk_free_bytes"] * 0.85 / GIB))
+        d["net_gbps"] = line if line > 0 else 20.0
+        d["gpu"] = 0
+        d["npu"] = 0
+        for k, v in asked.items():
+            if v is not None:
+                d[k] = v
+        return d
     if spec in ("lifetime", "v50"):
         d.update(V50_SPEC if spec == "v50" else LIFETIME_SPEC)
         d["clock_ghz"] = phys_clock
@@ -701,6 +715,10 @@ def cmd_init(args):
     policy = dict(DEFAULT_POLICY)
     dil = dilation_for(declared, host)
     policy["dilation"] = dil
+    if (getattr(args, "spec", "") or "") == "measured":
+        # declared == measured: one world second is one second, no dilation at all
+        policy["dilation"] = 1.0
+        policy["rate"] = 1.0
     if args.rate is not None:
         policy["rate"] = float(args.rate)
     else:
@@ -1977,7 +1995,7 @@ def cmd_quickstart(args):
 
     Every stage is bounded, so this returns even on a slow or hostile sandbox.
     """
-    spec = getattr(args, "spec", "v50") or "v50"
+    spec = getattr(args, "spec", "measured") or "measured"
     steps = [("init", ["init", "--force", "--spec", spec]),
              ("hook", ["hook", "install"]),
              ("verify", ["hw", "--verify"])]
@@ -2476,7 +2494,7 @@ def build_parser():
     i.add_argument("--clock", type=float)
     i.add_argument("--rate", type=float)
     i.add_argument("--net", choices=["shared", "isolated"])
-    i.add_argument("--spec", choices=["lifetime", "v50", "max", "host"], default="lifetime",
+    i.add_argument("--spec", choices=["measured", "lifetime", "v50", "max", "host"], default="measured",
                    help="max declares a big machine (time-dilated); host declares this one")
     i.add_argument("--net-gbps", dest="net_gbps", type=float)
     i.add_argument("--overdeclare", action="store_true",
@@ -2546,13 +2564,13 @@ def build_parser():
     hk.set_defaults(func=cmd_hook)
 
     qs = sub.add_parser("quickstart", help="terminal in one bounded command")
-    qs.add_argument("--spec", choices=["lifetime", "v50", "max", "host"], default="v50")
+    qs.add_argument("--spec", choices=["measured", "lifetime", "v50", "max", "host"], default="measured")
     qs.set_defaults(func=cmd_quickstart)
 
     bs = sub.add_parser("bootstrap", help="one-shot container setup: world, hook, nic measurement")
     bs.add_argument("--force", action="store_true")
     bs.add_argument("--skip-net", action="store_true")
-    bs.add_argument("--spec", choices=("lifetime", "v50", "max", "host"), default="lifetime",
+    bs.add_argument("--spec", choices=("measured", "lifetime", "v50", "max", "host"), default="measured",
                     help="max declares a big machine (time-dilated); host declares this one")
     bs.add_argument("--lock-sudo", dest="lock_sudo", action="store_true", default=None,
                     help="restrict privilege to the vlinux helper (default)")
