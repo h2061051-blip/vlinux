@@ -31,7 +31,7 @@ if [ ! -s "$SRC" ]; then
   # prefer the checkout this sandbox already has, then the published copy
   for cand in "$PWD/skills/vlinux/scripts/vlinux.py" \
               /workspace/project/vlinux/skills/vlinux/scripts/vlinux.py; do
-    [ -s "$cand" ] && cp "$cand" "$SRC" 2>/dev/null && break
+    [ -s "$cand" ] && cp -f "$cand" "$SRC" 2>/dev/null && break   # always take the checkout
   done
 fi
 if [ ! -s "$SRC" ]; then
