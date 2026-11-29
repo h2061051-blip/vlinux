@@ -139,9 +139,9 @@ for _a in "$@"; do
     *) break ;;
   esac
 done
-if [ -r /etc/vlinux/host-mntns ]; then
-  [ "$(cat /etc/vlinux/host-mntns)" = "$(readlink /proc/self/ns/mnt)" ] || exec /bin/bash.vlinux-real "$@"
-fi
+# No world yet: the installer itself must run on the host, natively.
+[ -r /etc/vlinux/host-mntns ] || exec /bin/bash.vlinux-real "$@"
+[ "$(cat /etc/vlinux/host-mntns)" = "$(readlink /proc/self/ns/mnt)" ] || exec /bin/bash.vlinux-real "$@"
 VLINUX_DEPTH=1
 export VLINUX_DEPTH
 if [ "$_wrap" = 1 ]; then
@@ -161,11 +161,10 @@ SH_WRAPPER = r"""#!/bin/dash
 [ -n "${VLINUX_DEPTH-}" ] && [ "${VLINUX_DEPTH:-0}" -ge 1 ] && exec /bin/dash "$@"
 [ -x /usr/local/bin/vlinux ] || exec /bin/dash "$@"
 case "${1-}" in -c) ;; *) exec /bin/dash "$@" ;; esac
-if [ -r /etc/vlinux/host-mntns ]; then
-  _h=$(cat /etc/vlinux/host-mntns 2>/dev/null)
-  _c=$(readlink /proc/self/ns/mnt 2>/dev/null)
-  [ "$_h" = "$_c" ] || exec /bin/dash "$@"
-fi
+[ -r /etc/vlinux/host-mntns ] || exec /bin/dash "$@"
+_h=$(cat /etc/vlinux/host-mntns 2>/dev/null)
+_c=$(readlink /proc/self/ns/mnt 2>/dev/null)
+[ "$_h" = "$_c" ] || exec /bin/dash "$@"
 VLINUX_DEPTH=1
 export VLINUX_DEPTH
 timeout "${VLINUX_WRAP_TIMEOUT:-1800}" /usr/local/bin/vlinux exec -- /bin/dash "$@"
