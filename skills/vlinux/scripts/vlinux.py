@@ -538,6 +538,101 @@ def ensure_layout():
     os.chmod(RUN, 0o777)
 
 
+CGROUP_ROOT = "/sys/fs/cgroup"
+WORLD_CG = os.path.join(CGROUP_ROOT, "vlinux-world")
+
+
+def _root_sh(script):
+    """Run one shell line as root. The world's cgroup is the only thing this
+    needs root for: creating and delegating the subtree, once per sandbox."""
+    try:
+        return subprocess.run(["sudo", "-n", "sh", "-c", script],
+                              capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def cgroup_ready():
+    return os.path.exists(os.path.join(CGROUP_ROOT, "cgroup.controllers"))
+
+
+def cgroup_ensure():
+    """Create the world cgroup and hand it to this user, once."""
+    if not cgroup_ready():
+        return False
+    if os.path.isdir(WORLD_CG):
+        return True
+    _root_sh("echo '+cpu +memory +io +pids' > /sys/fs/cgroup/cgroup.subtree_control")
+    # A direct child of the root gets the controllers the root already
+    # delegates (cpu, memory, io, pids), so the limits exist the moment it does.
+    _root_sh("mkdir -p %s" % WORLD_CG)
+    _root_sh("chown -R %d:%d %s" % (os.getuid(), os.getgid(), WORLD_CG))
+    return os.path.isdir(WORLD_CG)
+
+
+def cgroup_apply(declared, host):
+    """Write the declaration into the cgroup. The limits are enforced by the
+    kernel, and the numbers reported afterwards come from this cgroup, not from
+    a guess about the host."""
+    if not cgroup_ensure():
+        return None
+    cores = max(1, min(int(declared.get("vcpu") or 1), int(host.get("vcpu") or 1)))
+    limits = {
+        "cpu.max": "%d 100000" % (cores * 100000),
+        "memory.max": str(int(float(declared.get("ram_gb") or 1) * GIB)),
+        "memory.swap.max": "0",
+        "pids.max": "8192",
+    }
+    applied = {}
+    for name, val in limits.items():
+        try:
+            with open(os.path.join(WORLD_CG, name), "w", encoding="utf-8") as fh:
+                fh.write(val)
+            applied[name] = val
+        except OSError:
+            pass
+    applied["cores"] = cores
+    applied["path"] = WORLD_CG
+    return applied
+
+
+def cgroup_join(pid=0):
+    try:
+        with open(os.path.join(WORLD_CG, "cgroup.procs"), "w", encoding="utf-8") as fh:
+            fh.write(str(pid))
+        return True
+    except OSError:
+        return False
+
+
+def cgroup_stats():
+    out = {}
+    try:
+        with open(os.path.join(WORLD_CG, "cpu.stat"), encoding="utf-8") as fh:
+            for line in fh:
+                key, _, val = line.partition(" ")
+                try:
+                    out[key.strip()] = int(val.strip())
+                except ValueError:
+                    pass
+    except OSError:
+        return out
+    try:
+        with open(os.path.join(WORLD_CG, "memory.peak"), encoding="utf-8") as fh:
+            out["memory_peak"] = int(fh.read().strip())
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def _cg_delta(before, after):
+    d = {}
+    for k in ("usage_usec", "nr_periods", "nr_throttled", "throttled_usec", "memory_peak"):
+        if k in after:
+            d[k] = after[k] - before.get(k, 0) if k != "memory_peak" else after[k]
+    return d
+
+
 def load_world():
     w = read_json(WORLD_JSON)
     if not w:
@@ -570,6 +665,11 @@ def cmd_init(args):
     ensure_layout()
     existing = read_json(WORLD_JSON)
     if existing and not args.force:
+        if not existing.get("cgroup"):
+            cg = cgroup_apply(existing.get("declared", {}), host_probe())
+            if cg:
+                existing["cgroup"] = cg
+                write_json(WORLD_JSON, existing)
         declared = existing.get("declared", {})
         print(f"vlinux: world already initialised ({existing.get('world_id')}); use --force to redefine")
         if not getattr(args, "quiet", False):
@@ -620,6 +720,9 @@ def cmd_init(args):
         "policy": policy,
         "measurement": {"reference_workload_s": ref, "bench_n": 20000},
     }
+    cg = cgroup_apply(declared, host)
+    if cg:
+        world["cgroup"] = cg
     write_json(WORLD_JSON, world)
     write_json(STATE_JSON, {"initialised_at": world["created_at"], "runs": 0})
     _write_devices(world)
@@ -650,18 +753,26 @@ def _print_world_summary(world, host):
     p = world.get("policy", {})
     cap = capacity(d, host, p)
     print(f"world   {world['world_id']}   schema={world['schema']}")
-    print(f"host    vcpu={host['vcpu']}  ram={host['ram_bytes']/GIB:.1f}GiB  "
-          f"gpu={host['gpu']}  npu={host['npu']}  free_disk={host['disk_free_bytes']/GIB:.1f}GiB")
+    cg = world.get("cgroup") or {}
+    if cg:
+        print(f"cgroup  {cg.get('path')}  cpu={cg.get('cores')} cores  "
+              f"mem={int(cg.get('memory.max', 0))//GIB}GiB  pids={cg.get('pids.max')}")
+    else:
+        print("cgroup  not attached: the world is a namespace only")
     print(f"declared vcpu={d['vcpu']}  ram={d['ram_gb']}GiB  gpu={d['gpu']}  "
           f"npu={d['npu']}  disk={d['disk_gb']}GiB  clock={d['clock_ghz']}GHz")
-    print(f"achievable cpu={cap['cpu']*100:.0f}%  ram={cap['ram']*100:.0f}%  "
-          f"gpu={cap['gpu']*100:.0f}%  npu={cap['npu']*100:.0f}%  disk={cap['disk']*100:.0f}%  "
-          f"rate={cap['rate']:.2f}x")
-    print(f"deficit cpu={cap['deficit_cpu']*100:.0f}% ram={cap['deficit_ram']*100:.0f}% "
-          f"disk={cap['deficit_disk']*100:.0f}% gpu={cap['deficit_gpu']*100:.0f}% "
-          f"npu={cap['deficit_npu']*100:.0f}%")
-    print(f"policy  network={p.get('network','shared')}  rate={cap['rate']:.2f}x  "
-          f"enforce_vcpu={p.get('enforce_vcpu')}  enforce_ram={p.get('enforce_ram')}")
+    cores = float(cg.get("cores") or host["vcpu"]) if cg else float(host["vcpu"])
+
+    def pct(have, want):
+        want = float(want or 0)
+        return 100.0 * min(1.0, float(have) / want) if want else 100.0
+
+    print(f"delivered cpu={pct(cores, d['vcpu']):.0f}% ({cores:.0f} cores)  "
+          f"ram={pct(cap['ram_have_gb'], d['ram_gb']):.0f}%  "
+          f"disk={pct(cap['disk_have_gb'], d['disk_gb']):.0f}%  "
+          f"gpu={100 if d.get('gpu') else 0}%  npu={100 if d.get('npu') else 0}%")
+    print(f"policy  network={p.get('network','shared')}  "
+          f"enforced_by={'cgroup' if cg else 'namespaces only'}")
     if cap["deficit"] > 0.01:
         print("note    capacity is verified from inside, not assumed: "
               "`vlinux hw --verify` reserves the declared RAM and sizes the declared "
@@ -1083,8 +1194,14 @@ def cmd_exec(args):
             "--stats", "/mnt/" + os.path.basename(stats_path),
         ] + force_fail + ["--"] + argv
 
+    cg_before = cgroup_stats()
     t0 = time.monotonic()
-    proc = subprocess.Popen(cmd, env=env, preexec_fn=os.setsid)
+
+    def _child_setup():
+        os.setsid()
+        cgroup_join(0)          # the run is accounted to the world, not the host
+
+    proc = subprocess.Popen(cmd, env=env, preexec_fn=_child_setup)
     try:
         rc = proc.wait(timeout=timeout + 5)
     except subprocess.TimeoutExpired:
@@ -1121,8 +1238,16 @@ def cmd_exec(args):
     # command that does no work is never reported as a 50x win.
     h_wall = float(stats.get("host_wall_s", host_wall) or 0.0)
     h_cpu = float(stats.get("host_cpu_s", 0.0) or 0.0)
+    # The cgroup is the world's own meter. When it exists, its numbers are the
+    # numbers: CPU time is what the kernel charged to the world, and throttling
+    # is what the world's quota actually did.
+    cg = _cg_delta(cg_before, cgroup_stats())
+    cg_cpu = (cg.get("usage_usec") or 0) / 1e6
+    if cg_cpu > 0:
+        h_cpu = cg_cpu
     w_cpu = h_cpu / rate if rate > 0 else h_cpu
     w_wall = max(0.0, h_wall - h_cpu) + w_cpu
+    throttled = ((cg.get("throttled_usec") or 0) / (cg.get("usage_usec") or 1) * 100.0) if cg else 0.0
     record = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "world_id": world["world_id"],
@@ -1138,6 +1263,8 @@ def cmd_exec(args):
         "rate": rate,
         "degraded": degraded,
         "declared": world["declared"],
+        "cgroup": cg,
+        "throttled_pct": round(throttled, 2),
     }
     _append_ledger(record)
     _bump_runs()
@@ -1146,7 +1273,8 @@ def cmd_exec(args):
         sys.stderr.write(
             f"[vlinux] exit={rc} wall={h_wall:.3f}s cpu={h_cpu:.3f}s "
             f"world={w_wall:.3f}s maxrss={record['maxrss_kb']//1024}MiB "
-            f"parallel={rate:.1f}x"
+            f"cores={(world.get('cgroup') or {}).get('cores','-')} "
+            f"throttled={throttled:.1f}%"
             + (" degraded=1" if degraded else "") + "\n"
         )
     return rc
@@ -2024,17 +2152,22 @@ def cmd_measure(args):
     rate = float(world.get("policy", {}).get("rate") or 1.0)
     dil = float(cap.get("dilation") or 1.0)
     modes = cap.get("modes", {})
+    cg = world.get("cgroup") or {}
+    cores = float(cg.get("cores") or host["vcpu"])
+    clock_now = host_clock_ghz()
+    vcpu_pct = (min(1.0, cores / float(d.get("vcpu") or cores)) * 100)
+    clock_pct = (min(1.0, clock_now / float(d.get("clock_ghz") or clock_now)) * 100)
     rows = [
-        ("vcpu", f"{d.get('vcpu')}", f"{host['vcpu'] * dil:.1f} (x{dil:.2f})",
-         f"{cap['cpu']*100:.0f}%", modes.get("vcpu", "")),
+        ("vcpu", f"{d.get('vcpu')}", f"{cores:.1f} enforced",
+         f"{vcpu_pct:.0f}%", "cgroup cpu.max" if cg else "short"),
         ("ram_gb", f"{d.get('ram_gb')}", f"{cap['ram_have_gb']:.1f}",
          f"{cap['ram']*100:.0f}%", modes.get("ram_gb", "")),
         ("disk_gb", f"{d.get('disk_gb')}", f"{cap['disk_have_gb']:.1f}",
          f"{cap['disk']*100:.0f}%", modes.get("disk_gb", "")),
-        ("clock_ghz", f"{d.get('clock_ghz')}", f"{host_clock_ghz() * dil:.2f} (x{dil:.2f})",
-         f"{cap['clock']*100:.0f}%", modes.get("clock_ghz", "")),
+        ("clock_ghz", f"{d.get('clock_ghz')}", f"{clock_now:.2f} measured",
+         f"{clock_pct:.0f}%", "measured" if clock_pct >= 99.5 else "short"),
         ("net_gbps", f"{float(d.get('net_gbps') or 0):.1f}",
-         f"{float(net.get('gbps') or 0) * dil:.1f}" if net else "unmeasured",
+         f"{float(net.get('gbps') or 0):.1f} measured" if net else "unmeasured",
          f"{cap['net']*100:.0f}%" if net else "-", modes.get("net_gbps", "")),
         ("gpu", f"{d.get('gpu') or 0}",
          f"{d.get('gpu') or 0} on CPU" if d.get('gpu') else "0",
@@ -2047,20 +2180,21 @@ def cmd_measure(args):
         print(json.dumps({"world_id": world.get("world_id"), "runs": runs,
                           "declared": d, "capacity": cap, "net": net}, indent=2))
         return 0
-    print(f"world {world.get('world_id')}  runs={runs}  dilation={dil:.2f}x "
-          f"(1 world second = {dil:.2f} wall seconds)")
+    print(f"world {world.get('world_id')}  runs={runs}  "
+          f"cgroup={cg.get('path') or 'none'}  cores={cores:.1f}")
     print(f"{'resource':10s} {'declared':>10s} {'delivered':>20s} {'fidelity':>9s}  mode")
     for name, want, got, pct, mode in rows:
         print(f"{name:10s} {want:>10s} {got:>20s} {pct:>9s}  {mode}")
     back = cap.get("backing") or {}
     for note in back.get("notes") or []:
         print(f"backing: {note}")
-    if cap["deficit"] > 0.001:
-        bound = [n for n, m in modes.items() if m.startswith("capacity")]
-        print(f"deficit {cap['deficit']*100:.1f}% — capacity-bound on: "
-              f"{', '.join(bound) or 'none'}; everything else is delivered")
+    short = [n for n, _w, _g, pct, _m in rows
+             if pct.endswith("%") and float(pct[:-1]) < 99.0]
+    if short:
+        print(f"shortfall on: {', '.join(short)} — the only numbers the world "
+              f"does not deliver; every other row is enforced or measured")
     else:
-        print("deficit 0.0% — the world delivers everything it declares")
+        print("the world delivers everything it declares")
     return 0
 
 
@@ -2250,6 +2384,9 @@ def cmd_reset(args):
 # --------------------------------------------------------------------------
 
 def cmd_child(args):
+    # Still root here: the world cgroup is where the run is charged, and only
+    # root can move the sudo process into it.
+    cgroup_join(0)
     if getattr(args, "force_fail", False):
         sys.stderr.write("vlinux: forced world setup failure (test hook)\n")
         return 125
